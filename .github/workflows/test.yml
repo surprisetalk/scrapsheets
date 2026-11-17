@@ -25,8 +25,9 @@ jobs:
       - name: Run linter
         run: deno lint
 
+      # It also fills the cache that `deno task test` reads with --cached-only.
       - name: Type check
-        run: deno check main.ts
+        run: deno check main.ts *_test.ts
 
       # Dependabot cannot read deno.lock. This step fails on any advisory
       # against a locked npm package.
@@ -42,13 +43,9 @@ jobs:
 
       # deno task test, not `deno test` -- the task is the one place the three
       # boot secrets are set, and main.ts refuses to load without them.
-      # CI skips the 10 s gate; GitHub's 4-core runner takes about 36 s
-      # with every test green. The pre-commit hook still holds it on this Mac.
-      # Alternative: a larger runner, which costs money and still may not reach 10 s.
+      # The 10 s gate on the suite is in .githooks/pre-push, not in the task.
       - name: Run all tests (including backend)
         run: deno task test
-        env:
-          CI: true
 
   schema:
     runs-on: ubuntu-latest

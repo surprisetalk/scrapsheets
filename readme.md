@@ -3,14 +3,20 @@ deno task build
 deno task dev
 deno task test
 deno task status
-git config core.hooksPath .githooks  # once per clone: the CI test job before each commit
+git config core.hooksPath .githooks  # once per git clone; jj ci and jj push run the hooks without it
 ```
+
+`.githooks/pre-commit` runs every check that needs no network: gitleaks, shellcheck, format, lint, elm-review, the
+schema round-trip in a throwaway Postgres, and `deno task test` with its type check. It stores the suite's wall time in
+`.git/suite-ms`. `.githooks/pre-push` runs `deno audit`, which needs the network, and fails when that time passes 10 s.
 
 `deno task status` grades every likely failure mode of the deployed service and exits nonzero when one is below 1.0.
 **1.0 is the minimum passing grade**, 0.0 is total failure, and anything above 1.0 is headroom. The usage goals (a sheet
 made, a signup, a signup who made a sheet, a payment, and somebody other than the operator using the app) count like
 every other condition. snitch runs it every hour and mails the result each morning. `GET /status` is the same answer as
-JSON, answers 503 when a condition is below 1.0, and needs no login.
+JSON, answers 503 when a condition is below 1.0, and needs no login. The command gives `GET /status` 0.8 s and adds two
+conditions of its own: the answer came in time, and it graded at least 13 conditions. A probe that fails still prints
+both, at 0.
 
 The server refuses to start without `JWT_SECRET`, `TOKEN_SECRET` and `DSN_ENCRYPTION_KEY`, each a long random string
 that must stay the same across restarts. They used to fall back to a random value and only warn, which dropped every
@@ -276,7 +282,7 @@ templates/pages/portals <- queries. pages can't reference anything, agents can r
 - `package.json` holds only npm `overrides`:
 
   ```json
-  { "react-native-fs": "npm:empty-npm-package@1.0.0", "glob": "14.0.3", "uuid": "11.1.1" }
+  { "react-native-fs": "npm:empty-npm-package@1.0.0", "glob": "14.0.6", "uuid": "11.1.1" }
   ```
 
   alasql's optional `react-native-fs` pulled in react-native, shell-quote and image-size, and nothing in Deno loads

@@ -2308,9 +2308,9 @@ const RUN_OK = () =>
 // The wait is raced from outside find() rather than through find's own
 // { signal }: an aborted find caches a failed progress that a later find can
 // subscribe to after the terminal notification and never settle. automerge's
-// own handle timeout is 60 seconds where `deno task status` aborts the endpoint
-// at 30, so without a shorter wait one unreachable document is the alarm timing
-// out. The timer is cleared in a finally or Deno's op sanitizer reports it as a
+// own handle timeout is 60 seconds, so without a shorter wait one unreachable
+// document holds GET /status for a minute. `deno task status` gives up on the
+// endpoint at 0.8 s and grades that as a failed probe. The timer is cleared in a finally or Deno's op sanitizer reports it as a
 // leaked timer in every test that reaches this.
 const pauseSwitch = async (sheet_id: string, deadline: number): Promise<boolean | null> => {
   let timer: ReturnType<typeof setTimeout> | undefined;

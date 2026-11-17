@@ -36,11 +36,16 @@ is a shareable table, every sheet is an API.
 
 - `deno task build` — copy `src/*` to `dist`, then `elm make`.
 - `deno task dev` — build, then serve `dist`.
-- `deno task test` — the whole suite. Never `deno test --allow-all`: only the task sets `JWT_SECRET`, `TOKEN_SECRET` and
-  `DSN_ENCRYPTION_KEY`, and `main.ts` refuses to load without them. The task builds `dist` once, then runs three jobs at
-  once: one type check, the `--parallel` run (without `server_test.ts`), and `server_test.ts` as its own process. It
-  fails if any job fails or, outside CI, the wall time passes ten seconds. Time one file with
+- `deno task test` — the whole suite. Never `deno test --allow-all`: only the task sets `JWT_SECRET`, `TOKEN_SECRET`,
+  `DSN_ENCRYPTION_KEY` and `DATABASE_URL`, and `main.ts` refuses to load without the first three. The task builds `dist`
+  once, then runs three jobs at once: one type check (`deno test --no-run`, because `deno check` downloads npm packages
+  even with `--cached-only`), the `--parallel` run (without `server_test.ts`), and `server_test.ts` as its own process.
+  Every job runs `--cached-only`; on a cold cache, run `deno install` and `deno check main.ts *_test.ts` once. It fails
+  if any job fails. `.githooks/pre-push` fails when its wall time passed 10 s. Time one file with
   `deno test --allow-all <file>`. Check `top` first: a build job on the machine makes every timing wrong.
+- Floor on pc: the suite takes 15 to 17 s, and the hook about 20 s. The bottleneck is CPU: the suite needs about 76 s of
+  it (52 s in the jsdom files, 12 s in each server half), and pc's other work holds about half of its 16 threads. More
+  workers make it slower.
 - `deno task review` — elm-review. Keep it at zero suppressions. It and `elm_test.ts` run under `npx -p elm@0.19.2-0`,
   because elm.json pins 0.19.2 and Homebrew's `elm` is 0.19.3; a cached `elm-stuff` hides the mismatch.
 - `deno task serve` — production, on pc: the `scrapsheets` unit in `/etc/nixos/flake.nix` runs it from this clone,
@@ -48,9 +53,16 @@ is a shareable table, every sheet is an API.
   `.git/logs/HEAD` (a commit) restarts it. Documents live in `data/automerge`, and `data/nightly.dump` is the nightly
   `pg_dump`.
 - `deno task status` — grade the deployed `GET /status`; exit nonzero below 1.0. snitch runs it every hour and mails the
-  result each morning.
-- `deno audit` — CI and the pre-commit hook fail on an advisory against `deno.lock`. A fix that is a transitive version
-  goes in `package.json`'s `overrides`, then the lock is regenerated.
+  result each morning. It imports nothing, gives the endpoint 0.8 s, and always prints its own two conditions.
+- `.githooks/pre-commit` — every check that needs no network. It stores the suite's wall time in `.git/suite-ms` for
+  `.githooks/pre-push`. It exports a test value for every key in `.env` and refuses to run when `.env` holds a key it
+  does not set, so no test reads production's `DATABASE_URL`. It runs deno `--cached-only`,
+  `deno task --node-modules-dir=manual` and npx with `npm_config_offline`. The schema round-trip runs in a throwaway
+  cluster on a unix socket in a temp folder.
+- `deno audit` — CI and `.githooks/pre-push` fail on an advisory against `deno.lock`. A fix that is a transitive version
+  goes in `package.json`'s `overrides`, then the lock is regenerated. `deno install --frozen=false` keeps a locked
+  version that the override no longer allows: first drop from `deno.lock` the top specifier that pulls it and the npm
+  entries on that chain.
 - `deno task vendor` — rebuild the browser bundles after you bump the versions at the top of `vendor.ts`.
 - `deno task db:plan` / `db:apply` — read the generated migration, then apply it. **On pc, `.env` is production's:
   `DATABASE_URL` is the `scrapsheets` database.** `db:apply` does not prompt. It allows only
@@ -75,8 +87,8 @@ that file. Keep the jsdom pairs even in boots: `grep -c "await boot(" page_test.
 - `main_test.ts` and `server_test.ts` — the server, in two halves of ordered `t.step`s (the cut is before the MCP step).
   `main_harness.ts` holds the shared boot and helpers. Each half runs in its own OS process, because `main.ts` reads
   `DATABASE_URL` from `Deno.env` at import and in the codex check, steps set and delete the Stripe and Resend keys, and
-  `--parallel` runs files as workers of one process. The task gives `server_test.ts` `DATABASE_URL` on `5436` with
-  `?max=1` (the gateway serves one PGlite session); `main_test.ts` keeps `5434`. Each half gets its own temp
+  `--parallel` runs files as workers of one process. The task gives `server_test.ts` `DATABASE_URL` on `5436` and the
+  `--parallel` run `5434`, each with `?max=1` (the gateway serves one PGlite session). Each half gets its own temp
   `AUTOMERGE_DIR`, removed when the task ends, so tests never write the dev `data/automerge`. The harness reads its port
   from `DATABASE_URL`; the codex PGlite is the port + 1 and a dead port is the port + 4 or + 5, so no half meets the
   other's gateway. A step depends on the steps before it in its own file only. Run `server_test.ts` alone with

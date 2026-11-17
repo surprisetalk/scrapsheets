@@ -4748,6 +4748,9 @@ Deno.test(async function allTests(t) {
       // Deno's resolver reads neither /etc/hosts nor the OS resolver, so a name
       // only this machine knows resolves to nothing here and to loopback in
       // fetch. An empty answer graded as "no blocked address among them".
+      // TODO: You: choose how this lookup leaves the pre-commit hook. It asks pc's real resolver, so the hook makes one DNS query and fails offline.
+      //   1. Stub Deno.resolveDns to reject with Deno.errors.NotFound here. It stays offline, but no test then checks that Deno maps NXDOMAIN to NotFound.
+      //   2. Keep the real lookup and move it to a live status condition. It costs one more condition in GET /status.
       const nowhere = await refusal("http://nothing-resolves-here.invalid/x");
       assert(nowhere.includes("no address"), `a host that resolves to nothing is not a public host: ${nowhere}`);
     } finally {

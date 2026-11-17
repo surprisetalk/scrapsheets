@@ -1,14 +1,40 @@
 #!/bin/sh
-# The test job of .github/workflows/test.yml. The schema job needs Postgres, so it runs only in CI.
+# The offline checks: secrets, shell, format, lint, elm-review, the schema round-trip, and the suite with its type check.
+# deno audit needs the network, and the 10 s gate on the suite fails on a busy pc, so .githooks/pre-push runs both.
 set -e
-for tool in gitleaks shellcheck; do command -v "$tool" >/dev/null || { echo "pre-commit: expected $tool on PATH, received none. Fix: brew install $tool" >&2; exit 1; }; done
+for tool in gitleaks shellcheck initdb pg_ctl psql pg-schema-diff; do command -v "$tool" >/dev/null || { echo "pre-commit: expected $tool on PATH, received none. Fix: add $tool to pc's packages in /etc/nixos" >&2; exit 1; }; done
+# NOTE: The hook makes no network call. deno runs --cached-only, deno task skips its npm install, and npx reads only its cache. A cold cache fails here; run deno install and deno task review once online. Alternative: run the hook under unshare -n. It is Linux only, and the hook would refuse to run anywhere else.
+export DENO_NO_UPDATE_CHECK=1 npm_config_offline=true
+pg=$(mktemp -d)
+trap 'pg_ctl -D "$pg/data" -m immediate stop >/dev/null 2>&1 || true; rm -rf "$pg"' EXIT
+# A test value for every key in .env, so neither a test nor a deno --env-file that a test spawns reads production's. PGHOST names the throwaway cluster below.
+keys="DATABASE_URL PGHOST JWT_SECRET TOKEN_SECRET DSN_ENCRYPTION_KEY RESEND_API_KEY"
+export DATABASE_URL='postgresql://postgres@127.0.0.1:5434/postgres?max=1' PGHOST="$pg" JWT_SECRET=test TOKEN_SECRET=test DSN_ENCRYPTION_KEY=test RESEND_API_KEY=
+if [ -f .env ]; then
+  sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/\2/p' .env | while read -r key; do
+    case " $keys " in *" $key "*) ;; *) echo "pre-commit: expected a test value for every key in .env, received none for $key. Source: .env. Fix: add $key to keys in .githooks/pre-commit and export a test value for it." >&2; exit 1 ;; esac
+  done
+fi
 # gitleaks scans each commit that main@origin lacks, @ included. Alternative: gitleaks dir. It ignores .gitignore, so it scans .env and node_modules.
 ids=$(jj log --no-graph -r 'trunk()..@' -T 'commit_id ++ " "')
 gitleaks git --no-banner --redact -v --log-level warn --log-opts="--no-walk ${ids% }"
-jj file list 'glob:**/*.sh' | xargs shellcheck -x -P SCRIPTDIR .githooks/pre-commit
+jj file list 'glob:**/*.sh' | xargs shellcheck -x -P SCRIPTDIR .githooks/pre-commit .githooks/pre-push
 deno fmt --check
 deno lint
-deno check main.ts
-timeout 30 deno audit
-deno task review
-deno task test
+deno task --node-modules-dir=manual review
+# The schema round-trips: what psql creates from schema/db.sql is what pg-schema-diff would generate, so its plan is one blank line.
+# NOTE: A throwaway cluster in a temp folder, on a unix socket there and no TCP port, so it can never be pc's live cluster. Alternative: a loopback port. It can collide with the live cluster or the test gateways.
+(
+  initdb -A trust -U postgres -D "$pg/data" >"$pg/initdb.log" 2>&1 || { cat "$pg/initdb.log" >&2; exit 1; }
+  pg_ctl -D "$pg/data" -o "-c listen_addresses= -k $pg" -l "$pg/server.log" -w start >/dev/null || { cat "$pg/server.log" >&2; exit 1; }
+  psql -q -v ON_ERROR_STOP=1 -h "$pg" -U postgres -d postgres -c 'create database target' -c 'create database scratch'
+  psql -q -v ON_ERROR_STOP=1 -h "$pg" -U postgres -d target -f schema/db.sql >/dev/null
+  pg-schema-diff plan --from-dsn "postgres://postgres@/target?host=$pg" --to-dir schema --temp-db-dsn "postgres://postgres@/scratch?host=$pg" >"$pg/plan.sql"
+  if grep -q "[^[:space:]]" "$pg/plan.sql"; then echo "pre-commit: expected schema/db.sql to round-trip, received a plan that still changes the database. Source: pg-schema-diff plan. Fix: make schema/db.sql match what Postgres reports:" >&2; cat "$pg/plan.sql" >&2; exit 1; fi
+) &
+schema=$!
+start=$(date +%s%N)
+deno task --node-modules-dir=manual test
+# NOTE: The suite's wall time in ms goes to .git/suite-ms, and .githooks/pre-push gates it. jj push runs this hook first, so the time is the pushed code's. Alternative: pre-push runs the suite again. It costs a second run and a second copy of the test values above.
+echo $((($(date +%s%N) - start) / 1000000)) >"$(git rev-parse --git-path suite-ms)"
+wait "$schema"
