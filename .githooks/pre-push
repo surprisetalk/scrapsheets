@@ -10,7 +10,7 @@ cpu=$(cat "$(git rev-parse --git-path suite-cpu)") || {
   echo "pre-push: expected the suite's CPU seconds in .git/suite-cpu, received none. Source: .githooks/pre-commit writes it. Fix: run .githooks/pre-commit first." >&2
   exit 1
 }
-[ "$cpu" -le "$limit" ] || {
-  echo "pre-push: expected deno task test to use at most $limit CPU seconds, received $cpu. Source: .git/suite-cpu from the last .githooks/pre-commit. Fix: time each file with deno test --allow-all <file>, and cut the slowest before you add a feature." >&2
+[ "$cpu" -gt 0 ] && [ "$cpu" -le "$limit" ] || {
+  echo "pre-push: expected deno task test to use 1 to $limit CPU seconds, received $cpu. Source: .git/suite-cpu from the last .githooks/pre-commit. Fix: time each file with deno test --allow-all <file>, and cut the slowest before you add a feature." >&2
   exit 1
 }

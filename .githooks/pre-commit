@@ -33,15 +33,18 @@ deno task --node-modules-dir=manual review
   if grep -q "[^[:space:]]" "$pg/plan.sql"; then echo "pre-commit: expected schema/db.sql to round-trip, received a plan that still changes the database. Source: pg-schema-diff plan. Fix: make schema/db.sql match what Postgres reports:" >&2; cat "$pg/plan.sql" >&2; exit 1; fi
 ) &
 schema=$!
-# The CPU seconds, user and system, of every child that this shell waited for so far.
-cpu() {
-  times >"$cpu_raw"
-  awk 'NR == 2 { for (i = 1; i <= 2; i++) { split($i, a, /[ms]/); n += a[1] * 60 + a[2] } printf "%d\n", n }' "$cpu_raw"
-}
+# The CPU seconds, user and system, of every child that this shell waited for so far. times runs in this shell, not in a
+# command substitution: a subshell has no children, and its times are 0.
 cpu_raw=$(mktemp)
+cpu() { awk 'NR == 2 { for (i = 1; i <= 2; i++) { split($i, a, /[ms]/); n += a[1] * 60 + a[2] } printf "%d\n", n }' "$cpu_raw"; }
+times >"$cpu_raw"
 before=$(cpu)
 deno task --node-modules-dir=manual test
-# NOTE: The suite's CPU seconds go to .git/suite-cpu, and .githooks/pre-push gates them. jj push runs this hook first, so the count is the pushed code's. Alternative: pre-push runs the suite again. It costs a second run and a second copy of the test values above.
-echo $(($(cpu) - before)) >"$(git rev-parse --git-path suite-cpu)"
+times >"$cpu_raw"
+used=$(($(cpu) - before))
 rm -f "$cpu_raw"
+# A suite that ran used CPU, so 0 is a broken count, and the gate must not pass on it.
+[ "$used" -gt 0 ] || { echo "pre-commit: expected the suite's CPU seconds from times, received $used. Source: the cpu function in this hook. Fix: run times after a command in this shell and read its second line." >&2; exit 1; }
+# NOTE: The suite's CPU seconds go to .git/suite-cpu, and .githooks/pre-push gates them. jj push runs this hook first, so the count is the pushed code's. Alternative: pre-push runs the suite again. It costs a second run and a second copy of the test values above.
+echo "$used" >"$(git rev-parse --git-path suite-cpu)"
 wait "$schema"
