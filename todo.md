@@ -10,6 +10,11 @@ here.
 
 ## Ready
 
+- [ ] `deno task test` finishes in under 10 s on pc. Fact: it takes 15 to 17 s there beside pc's other work, and about
+      76 CPU seconds. `.githooks/pre-push` refuses a push past 160 CPU seconds.
+  1. Cut the CPU of the jsdom files sync, library, page and glue: each test there costs about 0.5 s. More workers do not
+     help.
+
 Decision: scrapsheets is in the Platforms bucket (you, 31 Oct). Each feature builds its recommended design, with
 `REVIEW:` notes for the owner.
 

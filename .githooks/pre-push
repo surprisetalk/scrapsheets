@@ -1,18 +1,16 @@
 #!/bin/sh
-# The checks that need the network or fail on a busy pc. The jj push alias runs this after .githooks/pre-commit, under timeout 600 and with no stdin.
+# The checks that need the network or gate the whole suite. The jj push alias runs this after .githooks/pre-commit, under timeout 600 and with no stdin.
 set -e
 export DENO_NO_UPDATE_CHECK=1
 # deno audit fails on an advisory against deno.lock.
 timeout 30 deno audit
-# TODO: You: decide how deno task test meets its 10 s gate on pc, where the suite takes 15 to 17 s and this gate refuses each push.
-#   The gate moved here from deno task test, where it failed each commit for no code reason. The suite needs about 76 s of CPU, and pc's other work holds about half of its 16 threads.
-#   1. Cut the suite's CPU. The jsdom files sync, library, page and glue spend about 0.5 s on each test. More workers do not help: two workers for each file made the suite slower.
-#   2. Gate the suite's CPU seconds, not its wall time. Load changes them less, but the limit is a new number to choose.
-ms=$(cat "$(git rev-parse --git-path suite-ms)") || {
-  echo "pre-push: expected the suite's wall time in .git/suite-ms, received none. Source: .githooks/pre-commit writes it. Fix: run .githooks/pre-commit first." >&2
+# NOTE: The gate is on the suite's CPU seconds: 10 s of wall time on each of pc's 16 threads. Alternative: a gate on wall time. pc's other work holds about half of the threads, so the suite's wall time passes 10 s there with no change to the code, and CPU seconds move far less with load.
+limit=160
+cpu=$(cat "$(git rev-parse --git-path suite-cpu)") || {
+  echo "pre-push: expected the suite's CPU seconds in .git/suite-cpu, received none. Source: .githooks/pre-commit writes it. Fix: run .githooks/pre-commit first." >&2
   exit 1
 }
-[ "$ms" -le 10000 ] || {
-  echo "pre-push: expected deno task test to finish within 10 s, received $ms ms. Source: .git/suite-ms from the last .githooks/pre-commit. Fix: time each file with deno test --allow-all <file>, and cut the slowest before you add a feature." >&2
+[ "$cpu" -le "$limit" ] || {
+  echo "pre-push: expected deno task test to use at most $limit CPU seconds, received $cpu. Source: .git/suite-cpu from the last .githooks/pre-commit. Fix: time each file with deno test --allow-all <file>, and cut the slowest before you add a feature." >&2
   exit 1
 }

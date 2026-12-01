@@ -7,8 +7,9 @@ git config core.hooksPath .githooks  # once per git clone; jj ci and jj push run
 ```
 
 `.githooks/pre-commit` runs every check that needs no network: gitleaks, shellcheck, format, lint, elm-review, the
-schema round-trip in a throwaway Postgres, and `deno task test` with its type check. It stores the suite's wall time in
-`.git/suite-ms`. `.githooks/pre-push` runs `deno audit`, which needs the network, and fails when that time passes 10 s.
+schema round-trip in a throwaway Postgres, and `deno task test` with its type check. It stores the suite's CPU seconds
+in `.git/suite-cpu`. `.githooks/pre-push` runs `deno audit`, which needs the network, and fails when the suite used more
+than 160 CPU seconds.
 
 `deno task status` grades every likely failure mode of the deployed service and exits nonzero when one is below 1.0.
 **1.0 is the minimum passing grade**, 0.0 is total failure, and anything above 1.0 is headroom. The usage goals (a sheet

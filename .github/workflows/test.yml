@@ -43,7 +43,7 @@ jobs:
 
       # deno task test, not `deno test` -- the task is the one place the three
       # boot secrets are set, and main.ts refuses to load without them.
-      # The 10 s gate on the suite is in .githooks/pre-push, not in the task.
+      # The CPU gate on the suite is in .githooks/pre-push, not in the task.
       - name: Run all tests (including backend)
         run: deno task test
 

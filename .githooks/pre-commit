@@ -1,6 +1,6 @@
 #!/bin/sh
 # The offline checks: secrets, shell, format, lint, elm-review, the schema round-trip, and the suite with its type check.
-# deno audit needs the network, and the 10 s gate on the suite fails on a busy pc, so .githooks/pre-push runs both.
+# deno audit needs the network, so .githooks/pre-push runs it, with the gate on the CPU seconds that the suite stores here.
 set -e
 for tool in gitleaks shellcheck initdb pg_ctl psql pg-schema-diff; do command -v "$tool" >/dev/null || { echo "pre-commit: expected $tool on PATH, received none. Fix: add $tool to pc's packages in /etc/nixos" >&2; exit 1; }; done
 # NOTE: The hook makes no network call. deno runs --cached-only, deno task skips its npm install, and npx reads only its cache. A cold cache fails here; run deno install and deno task review once online. Alternative: run the hook under unshare -n. It is Linux only, and the hook would refuse to run anywhere else.
@@ -33,8 +33,15 @@ deno task --node-modules-dir=manual review
   if grep -q "[^[:space:]]" "$pg/plan.sql"; then echo "pre-commit: expected schema/db.sql to round-trip, received a plan that still changes the database. Source: pg-schema-diff plan. Fix: make schema/db.sql match what Postgres reports:" >&2; cat "$pg/plan.sql" >&2; exit 1; fi
 ) &
 schema=$!
-start=$(date +%s%N)
+# The CPU seconds, user and system, of every child that this shell waited for so far.
+cpu() {
+  times >"$cpu_raw"
+  awk 'NR == 2 { for (i = 1; i <= 2; i++) { split($i, a, /[ms]/); n += a[1] * 60 + a[2] } printf "%d\n", n }' "$cpu_raw"
+}
+cpu_raw=$(mktemp)
+before=$(cpu)
 deno task --node-modules-dir=manual test
-# NOTE: The suite's wall time in ms goes to .git/suite-ms, and .githooks/pre-push gates it. jj push runs this hook first, so the time is the pushed code's. Alternative: pre-push runs the suite again. It costs a second run and a second copy of the test values above.
-echo $((($(date +%s%N) - start) / 1000000)) >"$(git rev-parse --git-path suite-ms)"
+# NOTE: The suite's CPU seconds go to .git/suite-cpu, and .githooks/pre-push gates them. jj push runs this hook first, so the count is the pushed code's. Alternative: pre-push runs the suite again. It costs a second run and a second copy of the test values above.
+echo $(($(cpu) - before)) >"$(git rev-parse --git-path suite-cpu)"
+rm -f "$cpu_raw"
 wait "$schema"

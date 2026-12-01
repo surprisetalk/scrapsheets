@@ -41,7 +41,7 @@ is a shareable table, every sheet is an API.
   once, then runs three jobs at once: one type check (`deno test --no-run`, because `deno check` downloads npm packages
   even with `--cached-only`), the `--parallel` run (without `server_test.ts`), and `server_test.ts` as its own process.
   Every job runs `--cached-only`; on a cold cache, run `deno install` and `deno check main.ts *_test.ts` once. It fails
-  if any job fails. `.githooks/pre-push` fails when its wall time passed 10 s. Time one file with
+  if any job fails. `.githooks/pre-push` fails when it used more than 160 CPU seconds. Time one file with
   `deno test --allow-all <file>`. Check `top` first: a build job on the machine makes every timing wrong.
 - Floor on pc: the suite takes 15 to 17 s, and the hook about 20 s. The bottleneck is CPU: the suite needs about 76 s of
   it (52 s in the jsdom files, 12 s in each server half), and pc's other work holds about half of its 16 threads. More
@@ -54,7 +54,7 @@ is a shareable table, every sheet is an API.
   `pg_dump`.
 - `deno task status` — grade the deployed `GET /status`; exit nonzero below 1.0. snitch runs it every hour and mails the
   result each morning. It imports nothing, gives the endpoint 0.8 s, and always prints its own two conditions.
-- `.githooks/pre-commit` — every check that needs no network. It stores the suite's wall time in `.git/suite-ms` for
+- `.githooks/pre-commit` — every check that needs no network. It stores the suite's CPU seconds in `.git/suite-cpu` for
   `.githooks/pre-push`. It exports a test value for every key in `.env` and refuses to run when `.env` holds a key it
   does not set, so no test reads production's `DATABASE_URL`. It runs deno `--cached-only`,
   `deno task --node-modules-dir=manual` and npx with `npm_config_offline`. The schema round-trip runs in a throwaway
