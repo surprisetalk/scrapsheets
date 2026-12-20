@@ -4343,6 +4343,10 @@ const markupCell = (node: Markup | null): string => {
 // section keeps the middle rank, so a table written without one is untouched.
 const SECTION_RANK: Record<string, number> = { THEAD: 0, TFOOT: 2 };
 
+// TODO: You poll an XLSX or a PDF and get rows, not one cell.
+// 1. XLSX: SheetJS 0.20.3 carries no known advisory, so `XLSX.read` is now allowed. Decide first how a workbook with
+//    many sheets picks one, like `rows_path`.
+// 2. PDF: a PDF whose tables a converter turns into HTML reads through `htmlDelimited()`. A scanned PDF does not.
 /** The one table in an HTML document, written back out as a delimited file. HTML
  * is the one format here whose rows already are a header and a grid, so they go
  * through `parseDelimited` -- the reader a CSV feed and an uploaded file both
@@ -9967,6 +9971,12 @@ const CODEX_OPS: Record<string, (far: Far, col: unknown, value: string) => unkno
   notnull: (far, col) => far`${col} is not null`,
 };
 
+// TODO: You write to the database you connected, sync it incrementally, and connect more engines.
+// 1. Decide first the masking model: a write grant per connection, off by default, with row and column masking.
+// 2. Incremental sync by a watermark column. CDC or logical replication after that.
+// 3. More engines, one at a time, each with its own driver and `cannotConnect()` mapping: MySQL, SQLite, SQL Server,
+//    DuckDB, BigQuery, Snowflake, Redshift, ClickHouse, MongoDB, Athena. Decide the first.
+// 4. SSH tunnel and TLS options.
 /** Did this credential fail to get in, as opposed to the far server answering
  * about the statement it was sent?
  *

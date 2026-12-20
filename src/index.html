@@ -1526,6 +1526,20 @@
             }, 'newDoc'),
           );
 
+          // TODO: You branch a query, edit it freely, and merge it back, and you promote alert, chart and net-http sheets too.
+          // 1. Branch with automerge `clone` of the source handle's document: store the clone as the fork's own
+          //    document, so `merge` can carry both histories. A bundled source still takes the JSON copy.
+          // 2. Merge with `Automerge.merge(source, fork)` in `promoteDoc`; replace the `data[0].code` write and the
+          //    `forked_heads` key check. Show the keys that conflicted before the write.
+          // 3. Make `forkDoc` and `promoteDoc` accept `alert`, `chart` and `net-http`: drop the `query:` prefix
+          //    tests, and write `forked_code` as the sheet's own text field.
+          // 4. Teach `promoteColumns` the columns of an alert (its query's), a chart (its source's) and a net-http
+          //    feed (its stored rows' names).
+          // 5. Test each type with a real-automerge fork, as the query test in `sync_test.ts` does.
+          // 6. Skip the lineage warning for a fork of a bundled query: the glue refuses that promote anyway.
+          // TODO: You resolve the merges automerge cannot decide in a conflict view.
+          // 1. Design first: which conflicts `getConflicts` reports for a cell, and how the history modal shows them.
+
           // Fork: a copy of the sheet you are looking at, owned by you, with a link
           // back to what it came from. It works on a bundled example too, which is
           // what makes "start from a demo" mean anything. `demo` and `example` mark

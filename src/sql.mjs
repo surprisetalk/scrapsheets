@@ -654,6 +654,11 @@ export const expandSnippets = async (code, load) => {
     });
   }
   let count = 0;
+  // TODO: You write a snippet that takes arguments, like `{{f(x)}}`. It waits for a sheet that needs it.
+  // 1. Parse `{{name(a, b)}}` in `expand()`, split on top-level commas outside strings, bounded by `SNIPPET_ARGS_MAX`.
+  // 2. A third column `args` names the parameters; a call with another count is refused, naming both counts.
+  // 3. Substitute each parameter as a whole word outside strings, each argument in parentheses, before the recursive
+  //    expand. Completion inserts `name(` for a snippet with `args`.
   const expand = (text, stack) =>
     outsideStrings(text, (t) =>
       t.replace(/\{\{([^{}]*)\}\}/g, (_, raw) => {
@@ -953,6 +958,9 @@ export const knownType = (type) => {
     : Object.hasOwn(COLUMN_TYPES, type) || /^enum:.+/.test(type) || MONEY_SHAPE.test(type);
 };
 
+// TODO: A multi column takes its options from another sheet. It waits for a sheet that needs it.
+// 1. `multi:@table:<id>.<column>`; the page draws that column's distinct values as the checkboxes.
+// 2. Decide first how `checkColumnTypes` learns the options on the server without a read per write.
 /** `multi:a,b` is a family like `enum:`, and its cell is an array of its options.
  * Options split on `,` and are trimmed, as the page's colDecoder reads `enum:`.
  * Null for any other type. */

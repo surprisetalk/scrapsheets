@@ -8230,6 +8230,9 @@ typing one more letter is the way through.
 paletteCommands : Library -> String -> List Command
 paletteCommands shelf query =
     let
+        -- TODO: Search folds case correctly: "istanbul" finds "İstanbul".
+        -- 1. Case folding goes through JS `toLowerCase`, which turns "İ" into "i" plus a combining dot. A fix needs
+        --    normalization, which Elm lacks. Build it only after a real search breaks.
         needle =
             String.toLower (String.trim query)
 
@@ -11594,6 +11597,12 @@ subtotalCol sheet cols =
 groupValue : Col -> Row -> String
 groupValue by row =
     iif (blankCell by.key row) "" (cellText by.key row)
+
+
+
+-- TODO: You pivot rows by one column and columns by another, in the UI.
+-- 1. A pivot panel (row, column and value columns) over the same `subtotalGroups` fold. AlaSQL's `pivot` is correct
+--    once `checkPivot()` has checked it.
 
 
 {-| A group is every drawn row sharing one value of the grouping column, a blank
