@@ -146,6 +146,13 @@ agent; to ask about it, open an issue here.
 
 A queue, not a history. An item with one code site is a `TODO:` comment at that site.
 
+- TODO: A restart of the `scrapsheets` unit stops the old server in under 5 s.
+  1. On 2026-12-20, two stops in a row reached systemd's 90 s stop timeout and ended in SIGKILL, and the API answered
+     502 until then. The stop on 2026-12-16 was instant.
+  2. Find why `deno serve` outlives SIGTERM: `main.ts` registers no signal listener. Check first whether it waits for
+     open connections from cloudflared or the sync sockets.
+  3. Then exit on SIGTERM in `main.ts`, or lower `TimeoutStopSec` in `/etc/nixos/flake.nix`.
+
 - TODO: `deno task test` finishes in under 10 s on pc, and with another project's tests running on the Mac or on pc.
   1. Find the bottleneck first: time each jsdom file inside the parallel run, not alone. Each test in sync, library,
      page and glue costs about 0.5 s of CPU, and more workers do not help.
