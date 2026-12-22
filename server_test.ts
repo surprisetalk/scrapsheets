@@ -1072,6 +1072,41 @@ Deno.test(async function allTests(t) {
       assertEquals([code, repro], [400, `curl -i '${url}'`], url);
       assert(error.includes(host), `${url} should be refused by name, got: ${error}`);
     }
+    // The proxy is open to anyone, so it reads no more of an answer than a feed's poll does.
+    {
+      const origFetch = globalThis.fetch;
+      let pulled = 0;
+      const chunk = new Uint8Array(BODY_CAP / 4).fill(65);
+      const chunks = (n: number, status = 200) => () =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              pull(c) {
+                if (pulled++ >= n) return c.close();
+                c.enqueue(chunk);
+              },
+            }, { highWaterMark: 0 }),
+            { status },
+          ),
+        );
+      try {
+        globalThis.fetch = chunks(64) as typeof fetch;
+        const { code, error } = await proxy("http://93.184.216.34/huge");
+        assertEquals(code, 502);
+        assert(error.includes("too large") && error.includes(`${BODY_CAP}`), error);
+        assertEquals(pulled, 5, "it stops one chunk past the cap");
+        pulled = 0;
+        globalThis.fetch = chunks(64, 500) as typeof fetch;
+        const broken = await proxy("http://93.184.216.34/huge");
+        assertEquals([broken.code, broken.status, pulled], [502, 500, 5], "a failing origin keeps its own status");
+        pulled = 0;
+        globalThis.fetch = chunks(4) as typeof fetch;
+        const whole = await app.request(`/proxy?url=${encodeURIComponent("http://93.184.216.34/whole")}`);
+        assertEquals([whole.status, (await whole.text()).length], [200, BODY_CAP], "a body at the cap passes whole");
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    }
     const { code, error } = await proxy("notaurl");
     assertEquals(code, 502);
     assert(
@@ -3244,6 +3279,7 @@ Deno.test(async function allTests(t) {
         ["GET", `/sheet/chart:${bareChart.documentId}`, {}, 400, "no rows in it"],
         ["GET", `/sheet/${lostChart.sheet_id}`, {}, 404, "no document"],
         ["POST", `/codex-db/${conn.documentId}`, json({ a: 1 }), 400, "dsn"],
+        ["POST", `/codex-db/${conn.documentId}:x`, json({ dsn: CODEX_DSN }), 403, "no access"],
         ["POST", `/codex-db/${conn.documentId}`, json({ dsn: "postgresql://u:p@nope.invalid:5432/db" }), 200, ""],
         ["GET", `/codex/codex-db:${conn.documentId}`, {}, 502, "did not answer"],
       ] as const
@@ -3726,6 +3762,30 @@ Deno.test(async function allTests(t) {
       }),
     });
     assert(rpc.ok, `mcp answered ${rpc.status}`);
+    // A tool may name another sheet than the url's, and the row lands on the sheet it touched.
+    const other = automerge.create<Sheet>({
+      type: "table",
+      data: [arrayify([{ name: "a", type: "text", key: "0" }]), { 0: "x" }],
+    });
+    const other_id = `table:${other.documentId}`;
+    await put(owner, `/library/${other_id}`, {});
+    for (const [name, args] of [["read_sheet", {}], ["write_cells", { cells: [{ row: 0, col: "a", value: "b" }] }]]) {
+      const { result } = await post(owner, `/mcp/${sheet_id}`, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: { ...args as object, sheet_id: other_id } },
+      });
+      assertEquals(result.isError, false, JSON.stringify(result));
+    }
+    const mcpRows = async (id: string) =>
+      (await sql`
+        select a.action from audit a inner join usr u using (usr_id)
+        where a.sheet_id = ${id} and a.via = 'mcp' and u.email = 'audit-owner@example.com' order by a.action
+      `).map((r: { action: string }) => r.action);
+    assertEquals(await mcpRows(other_id), ["mcp read_sheet", "mcp write_cells"], "on the sheet the call named");
+    assertEquals(await mcpRows(sheet_id), [], "and not on the sheet in the url");
+
     const { data: { key } }: { data: { key: string } } = await post(owner, `/library/${sheet_id}/secret`, {
       name: "api",
     });
@@ -3956,6 +4016,7 @@ Deno.test(async function allTests(t) {
     const heard: { url: string; headers: Record<string, string>; body: string }[] = [];
     let answer = 200;
     let inboxDoc = hand;
+    const crowd: string[] = [];
     const origFetch = globalThis.fetch;
     globalThis.fetch = ((url: string, init?: RequestInit) => {
       heard.push({ url, headers: Object.fromEntries(new Headers(init?.headers).entries()), body: String(init?.body) });
@@ -4080,10 +4141,35 @@ Deno.test(async function allTests(t) {
       assertEquals(heard.length, pinged + 1, "a delivery in is a delivery out");
       assertEquals(heard.at(-1)?.url, "http://93.184.216.34/inbox");
       assertEquals(JSON.parse(heard.at(-1)!.body).event, "change");
+
+      // Past one flush's bound of 1,000 hooks the rest go out on the next flush, each hook once. The first
+      // sheet's 995 stand for a crowd: its budget is spent, so they fill the bound and post nothing.
+      for (let i = 0; i < 3; i++) {
+        const doc = automerge.create<Sheet>({ type: "table", data: [arrayify([])] });
+        crowd.push(`table:${doc.documentId}`);
+        await put(jwt, `/library/table:${doc.documentId}`, {});
+      }
+      const ordered = await sql`select sheet_id from sheet where sheet_id = any(${crowd}) order by doc_id`;
+      const [full, cut, late] = ordered.map((r: { sheet_id: string }) => r.sheet_id);
+      hookBucket(full).rows = -1_000_000_000;
+      for (const [id, n] of [[full, 995], [cut, 10], [late, 1]] as const) {
+        await sql`
+          insert into webhook (sheet_id, url)
+          select ${id}, 'http://93.184.216.34/crowd/' || ${id}::text || '/' || i from generate_series(1, ${n}::int) i
+        `;
+      }
+      heard.length = 0;
+      await flushed();
+      const crowded = () => heard.filter((h) => h.url.includes("/crowd/")).map((h) => h.url);
+      assertEquals(crowded().length, 10, "a flush ends on a whole sheet, so its hooks are not posted twice");
+      await flushWebhooks();
+      assert(crowded().some((url) => url.includes(late)), "the hook past the bound is posted by the next flush");
+      await flushWebhooks();
+      assertEquals([crowded().length, new Set(crowded()).size], [11, 11], "and every hook is posted once");
     } finally {
       globalThis.fetch = origFetch;
       // Nothing after this step may post to the address above for real.
-      await sql`delete from webhook where sheet_id in (${sheet_id}, ${`net-hook:${inboxDoc.documentId}`})`;
+      await sql`delete from webhook where sheet_id = any(${[sheet_id, `net-hook:${inboxDoc.documentId}`, ...crowd]})`;
     }
   });
 
@@ -4164,8 +4250,28 @@ Deno.test(async function allTests(t) {
       assertEquals(failed.status, null);
       assert(failed.error.includes("connection reset"), `the failure is the poller's record: ${failed.error}`);
 
+      // A host that takes the secret and then points inside our network is refused, and the secret has left all the same.
+      answer = () => new Response(null, { status: 302, headers: { location: "http://127.0.0.1:9/" } });
+      assertEquals((await test(request)).status, 400);
+      assertEquals(asked.at(-1)?.headers["x-api-key"], "sk-test");
+
       const [{ n }] = await sql`select count(*)::int as n from net where sheet_id = ${sheet_id}`;
-      assertEquals(n, 0, "a pre-flight writes nothing");
+      assertEquals(n, 0, "a pre-flight stores no run");
+      // It sends the sheet's secrets to a url the caller picks, so each one that got as far as the request is on the
+      // audit log, refused after it or not: by who and never by what, so no url, body or secret.
+      const audited = await sql`
+        select u.email, a.action, a.via, a.detail from audit a inner join usr u using (usr_id)
+        where a.sheet_id = ${sheet_id} and a.action like '%preflight'
+      `;
+      assertEquals(
+        audited.map((r: Record<string, unknown>) => ({ ...r })),
+        Array(6).fill({
+          email: "pilot@example.com",
+          action: "POST /library/:id/preflight",
+          via: "jwt",
+          detail: {},
+        }),
+      );
     } finally {
       globalThis.fetch = origFetch;
       hostDue.delete("93.184.216.34");
@@ -4256,6 +4362,11 @@ Deno.test(async function allTests(t) {
       const g = await (await send("/import/preview", body)).json();
       assertEquals(g.data.cols[0].type, "text");
     }
+
+    // A zero-padded code is text, or 02134 is stored as 2134. A lone zero and a decimal are still numbers.
+    const padded = await (await send("/import/preview", "zip,n,neg\n02134,0,-0.5\n10001,0.5,0\n")).json();
+    assertEquals(padded.data.cols.map((c: { type: string }) => c.type), ["text", "num", "num"]);
+    assertEquals(padded.data.rows[0], { "0": "02134", "1": 0, "2": -0.5 });
 
     // has_pick answers membership over the array or its JSON text, null for a null cell, and refuses what is neither.
     const has = await post(jwt, `/query`, {
@@ -4920,6 +5031,14 @@ Deno.test(async function allTests(t) {
     assertEquals(after, before + 1, "running it now writes the run's row");
     assertEquals(ran.method, "ALERT", "and answers the row it wrote");
     assertEquals(JSON.parse(String(ran.body)).status, "firing");
+    const audited = await sql`
+      select usr_id, via, detail from audit where sheet_id = ${alert_id} and action = 'POST /library/:id/run'
+    `;
+    assertEquals(
+      audited.map((r: Record<string, unknown>) => ({ ...r })),
+      [{ usr_id, via: "jwt", detail: { status: 200 } }],
+      "and the audit log says who ran it",
+    );
 
     // The due entry was cleared and then set from the sheet's own interval, so
     // the tick a second later does not run again what a person just ran. On the

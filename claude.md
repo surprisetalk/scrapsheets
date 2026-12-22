@@ -259,9 +259,9 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   `noShare` until an answer carries `members`, and the panel hides the member list, the share form and the public flag,
   and says why.
 - Audit: the `audit` table, read as `library:audit`. `record()` is the one writer. HTTP routes in `AUDITED` log after
-  success; `GET /library.zip` logs `export` per sheet it holds; the socket logs `open` and a first `edit` per peer per
-  document; MCP logs `mcp <tool>`; a query logs `query` per sheet it resolves. A row that cannot be written fails its
-  request.
+  success; a pre-flight logs before it sends; `GET /library.zip` logs `export` per sheet it holds; the socket logs
+  `open` and a first `edit` per peer per document; MCP logs `mcp <tool>` on the sheet the call names; a query logs
+  `query` per sheet it resolves. A row that cannot be written fails its request.
 
 **Inbound**
 
@@ -275,9 +275,9 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   `multi:` family `knownType()` accepts. Inference never guesses money. A money column imports its cells as numbers
   through `numericType()`. `inferType` proposes `multi:<options>` (first-seen order) for a column where every non-blank
   cell splits on commas into picks, no cell names a pick twice, at least one cell holds two, and at most
-  `MULTI_GUESS_MAX` options exist; the guesses run num, bool, multi, text. `parseDelimited` turns a multi cell into its
-  array (blank is null). `GET /openapi/:id` writes a multi column as
-  `{ type: "array", items: { type: "string", enum } }`.
+  `MULTI_GUESS_MAX` options exist; the guesses run num, bool, multi, text, and a column holding a zero-padded value is
+  never num. `parseDelimited` turns a multi cell into its array (blank is null). `GET /openapi/:id` writes a multi
+  column as `{ type: "array", items: { type: "string", enum } }`.
 
 **Polling**
 
@@ -363,6 +363,7 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 
 **Alerts**
 
+- `sendAlertEmail` and `sendDigestEmail` give Resend 10 s. A timeout is a delivery line, as a refusal is, never a throw.
 - `when` is `rows` (default), `added` or `removed`. `ALERT_WHEN` ↔ `whenSpec`. `status` is the verdict, `delivery` what
   was done. A change condition's first run is a silent baseline. Past `ALERT_ROWS` is an `error` row.
 - A `to` matching `^https?://` goes through `sendAlertUrl` and `safeFetch`: Slack `{text}`, Discord `{content}`, Teams
@@ -386,13 +387,14 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 **Outbound**
 
 - `safeFetch` is the one door out. It sends `USER_AGENT` and runs `assertPublicHost()` on the literal and every resolved
-  address. Only a GET follows a redirect. A DNS not-found is a 400; any other resolver failure is a 502. `holdHost()`
-  writes `hostDue`: the later of the gap and `Retry-After`.
+  address. Only a GET follows a redirect. `GET /proxy` reads through `readBody` and refuses past `BODY_CAP`. A DNS
+  not-found is a 400; any other resolver failure is a 502. `holdHost()` writes `hostDue`: the later of the gap and
+  `Retry-After`.
 - Webhooks: `POST /library/:id/webhook` needs a signed `ping` to answer 2xx. `flushWebhooks()` posts one signed `change`
   per hook per touched document, heard on storage `doc-saved` / `doc-compacted` (the first save after `doc-loaded` is
   not a change); a net row touches too. Signed with the sheet's `hook` key. A provider-scheme sheet cannot register.
   Spends `webhooks`. `WEBHOOK_FAILS_MAX` failures disable a hook, which fails `GET /status`. `WEBHOOK_FLUSH_MAX` bounds
-  a flush. Owner or editor only.
+  a flush, cut after a whole document; the rest wait for the next. Owner or editor only.
 - Exports: `GET /export/:id.{csv,json,ndjson,md,ics,xlsx,parquet}` is one route over `EXPORTS`; add a format by adding a
   row. xlsx: SheetJS 0.20.3 through `npm:@e965/xlsx` (see the `REVIEW:` note above its import), **write only, never
   read**. `xlsxCell` types by `canonicalType`, `XLSX_FORMATS` per column (a duration as a day fraction under

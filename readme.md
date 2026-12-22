@@ -58,7 +58,7 @@ The base is `https://sheets-api.scrap.land`. `:id` is a sheet id, such as `table
   and registers it only on a 2xx. Then each change to the sheet is posted there, signed as an inbound delivery is. `GET`
   lists each url with its last outcome. Ten failures in a row stop a receiver until the same `POST`. `DELETE` with the
   url removes it.
-- `POST /library/:id/preflight`: `{"url","headers","method","body"}` runs a feed's request once and writes nothing.
+- `POST /library/:id/preflight`: `{"url","headers","method","body"}` runs a feed's request once and stores no run.
 - `POST /library/:id/run`: poll a feed now. `{"cursor":"2024-01-31"}` asks the feed again from that date.
 - `POST /import/preview`, `POST /import/csv?types={"col":"num"}`: the guessed type of each column of a CSV, then the
   sheet made with the types that you settled. A value that does not fit its type is refused by line.

@@ -1097,6 +1097,24 @@ Deno.test(async function allTests(t) {
         sent.push({ to, rows, added: diff?.added.length ?? -1, removed: diff?.removed ?? -1 });
         return Promise.resolve("sent");
       };
+      // Every request to Resend while `run` runs, answered by `answer`: whether each carried a timeout.
+      const resend = async (answer: () => Promise<Response>, run: () => Promise<void>) => {
+        const posts: boolean[] = [];
+        const origFetch = globalThis.fetch;
+        Deno.env.set("RESEND_API_KEY", "re_test_key");
+        globalThis.fetch = ((input: string, init?: RequestInit) => {
+          if (!String(input).startsWith("https://api.resend.com/")) return origFetch(input, init);
+          posts.push(init?.signal instanceof AbortSignal);
+          return answer();
+        }) as typeof fetch;
+        try {
+          await run();
+        } finally {
+          globalThis.fetch = origFetch;
+          Deno.env.delete("RESEND_API_KEY");
+        }
+        return posts;
+      };
       const history = async () => {
         const [, ...rows] = await get<Table>(jwt, `/sheet/${alert_id}`, {});
         return rows.map((row) => JSON.parse(String(row.body)) as Record<string, unknown>);
@@ -1192,6 +1210,21 @@ Deno.test(async function allTests(t) {
         await pollAlert(alert_id, refuse, clock);
         assertEquals(refusals.length, 2, "the same rows must be sent again after a failed delivery");
         assertEquals((await history())[0].status, "firing", "a retry is a firing run, not an unchanged one");
+
+        // A Resend that hangs is a refused send: the post carries a timeout, and the run after it tries again.
+        const down = await resend(() => Promise.reject(new DOMException("Signal timed out.", "TimeoutError")), () => {
+          clock += 120_000;
+          return pollAlert(alert_id, undefined, clock);
+        });
+        assertEquals(down, [true], "one post, with a timeout on it");
+        const timedOut = (await history())[0];
+        assertEquals(timedOut.status, "firing", "a delivery that timed out is not a broken query");
+        assert(String(timedOut.delivery).includes("Signal timed out"), `got: ${timedOut.delivery}`);
+        await resend(() => Promise.resolve(Response.json({ id: "email_1" })), () => {
+          clock += 120_000;
+          return pollAlert(alert_id, undefined, clock);
+        });
+        assertEquals((await history())[0].delivery, "sent", "the same rows go out once Resend answers");
       }
 
       // A broken query is recorded against the sheet rather than thrown away.
@@ -1237,6 +1270,16 @@ Deno.test(async function allTests(t) {
         // A day later, with nothing new held, there is nothing to send.
         await sendDigestOnce(digest, clock + 25 * 3_600_000);
         assertEquals(digests.length, 1, "an empty day should not send an empty digest");
+
+        // A Resend that hangs fails one digest by name. A throw here would stop every account after this one.
+        const [{ digest_at }] = await sql`select digest_at from usr where email = 'bob@example.com'`;
+        await sql`update usr set digest_at = null where email = 'bob@example.com'`;
+        const down = await resend(
+          () => Promise.reject(new DOMException("Signal timed out.", "TimeoutError")),
+          () => sendDigestOnce(undefined, clock),
+        );
+        assertEquals(down, [true], "one post, with a timeout on it");
+        await sql`update usr set digest_at = ${digest_at} where email = 'bob@example.com'`;
       }
 
       // `when` asks a different question of the same answer: not "is there a
@@ -2824,7 +2867,7 @@ Deno.test(async function allTests(t) {
             { name: "seats", type: "num", key: 2 },
           ]),
           { 0: "2026-06-01", 1: "Kickoff; with a comma", 2: 40 },
-          { 0: "2026-07-04T18:30:00Z", 1: "Fireworks", 2: 900 },
+          { 0: "2026-07-04T18:30:00Z", 1: "Fireworks\r\nby the river", 2: 900 },
           // No zone at all -- the same shape `at2` holds in the xlsx fixture
           // above. `dateMs` reads it as UTC, so it must land on the exact same
           // instant, and therefore the exact same DTSTART line, as the row
@@ -2846,6 +2889,8 @@ Deno.test(async function allTests(t) {
         2,
         "a zone-less timestamp and its zoned twin both stamp UTC, so both rows share this line",
       );
+      // A Windows line break inside a cell is one escaped newline, never a bare CR in the line.
+      assert(lines.includes("SUMMARY:Fireworks\\nby the river"), JSON.stringify(lines));
       // RFC 5545 reserves the comma and semicolon inside a value.
       assert(lines.includes("SUMMARY:Kickoff\\; with a comma"), lines.join("\n"));
 
@@ -3268,6 +3313,12 @@ Deno.test(async function allTests(t) {
     const quoted = await importCsv('a,b\n"one\ntwo",2\nragged\n');
     assertEquals(quoted.status, 400);
     assert((await quoted.text()).includes("Line 4"), "a quoted newline still advances the line count");
+
+    // A quote left open takes every row under it into one cell, and in the last column the counts still match.
+    const open = await importCsv('item,size\nbolt,5"\nnut,3\n');
+    const openSaid = await open.text();
+    assertEquals(open.status, 400, openSaid);
+    assert(openSaid.includes("Line 2") && openSaid.includes("never closes"), openSaid);
 
     // 4 of 5 numbers used to make the column numeric and turn the fifth into NaN.
     const mixed = await importCsv("qty\n1\n2\n3\n4\nn/a\n");

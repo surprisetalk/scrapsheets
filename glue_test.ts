@@ -171,12 +171,12 @@ Deno.test({
       handle.broadcasts.map((m) => (m as Record<string, { type: string; channel?: string; value: unknown }>)[marker])
         .filter((m) => m.type === "update" && m.channel === "cell").map((m) => m.value);
     const tds = page.all("tbody tr").map((r) => [...r.querySelectorAll("td")]);
-    const visit = async (cell: (typeof tds)[0][0]) => {
-      for (const type of ["mouseenter", "click"]) await page.fire(cell, type);
-    };
+    const visit = (...moves: (typeof tds)[0]) =>
+      Promise.all(moves.flatMap((cell) => ["mouseenter", "click"].map((type) => page.fire(cell, type))));
     await visit(tds[3][0]);
-    await visit(tds[4][0]);
-    await visit(tds[3][0]);
+    await until(page.settle, "the leading cell send", () => cells().length === 1);
+    // Both in one tick: a wait between them can outlast the 200 ms on a busy machine.
+    await visit(tds[4][0], tds[3][0]);
     await until(page.settle, "the trailing cell send", () => cells().length === 2);
     const [first, last] = cells() as { x: number; y: number }[];
     assertEquals(first, last, "three moves, two sends: the row between was folded away and the last position landed");

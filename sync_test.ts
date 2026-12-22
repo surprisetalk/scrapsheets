@@ -1041,7 +1041,7 @@ const SHELL = [...(swSource.split("const SHELL = [")[1]?.split("]")[0] ?? "").ma
 if (SHELL.length < 2) {
   throw new Error(
     `Expected src/sw.js to hold a SHELL array of quoted paths, received ${SHELL.length} of them. ` +
-      `Source: page_test.ts parses it so the fake host serves exactly what the worker asks for. ` +
+      `Source: sync_test.ts parses it so the fake host serves exactly what the worker asks for. ` +
       `Fix: keep SHELL a literal array in src/sw.js, or teach this parser the new shape.`,
   );
 }
@@ -1387,7 +1387,7 @@ Deno.test("with no network the shell comes out of the cache", async () => {
 
 // The real Cache.addAll() rejects if any fetch answers with a non-2xx status,
 // and stores none of them -- not even the ones that came back fine. A mid-deploy
-// 404 on one file must not leave the other 15 cached under a stale worker that
+// 404 on one file must not leave the others cached under a stale worker that
 // never activates: the next install (once the deploy finishes) starts from
 // nothing, not from a half-written shell.
 Deno.test("install refuses the whole shell if one path 404s, and keeps none of it", async () => {

@@ -6024,9 +6024,10 @@ const WEBHOOK_FLUSH_MS = 5_000;
 // Deliveries in flight at once during a flush, so one flush is bounded by
 // (hooks / this) times safeFetch's own timeout rather than by their sum.
 const WEBHOOK_PARALLEL = 20;
-// Hooks one flush delivers to. Past it the documents are announced again and
-// the next flush takes the rest, so a burst is late rather than a flush that
-// runs for hours while every later one waits behind it.
+// Hooks one flush delivers to, and then the rest of the last one's document.
+// The documents past it are announced again and the next flush takes them, so
+// a burst is late rather than a flush that runs for hours while every later
+// one waits behind it.
 const WEBHOOK_FLUSH_MAX = 1_000;
 
 // Documents changed since the last flush. Bounded like every map that grows
@@ -6082,24 +6083,27 @@ const deliverWebhook = async (
 export const flushWebhooks = async (fetcher = safeFetch, now = Date.now()): Promise<void> => {
   if (!touched.size) return;
   const doc_ids = [...touched];
-  const hooks: { webhook_id: string; sheet_id: string; url: string; failures: number }[] = await sql`
-    select w.webhook_id, w.sheet_id, w.url, w.failures from webhook w inner join sheet s using (sheet_id)
+  const hooks: { webhook_id: string; sheet_id: string; url: string; failures: number; doc_id: string }[] = await sql`
+    select w.webhook_id, w.sheet_id, w.url, w.failures, s.doc_id from webhook w inner join sheet s using (sheet_id)
     where s.doc_id = any(${doc_ids}) and w.failures < ${WEBHOOK_FAILS_MAX}
-    order by w.webhook_id
-    limit ${WEBHOOK_FLUSH_MAX}
+    order by s.doc_id, w.webhook_id
   `;
   // Cleared only once the query answered, so a database that blinked loses
-  // nothing; and announced again when the flush could not take them all.
+  // nothing; and announced again when the flush could not take them all. The
+  // cut falls between documents, or the next flush posts one's hooks again.
   for (const doc_id of doc_ids) touched.delete(doc_id);
-  if (hooks.length === WEBHOOK_FLUSH_MAX) {
-    console.error(`webhooks: a flush took ${WEBHOOK_FLUSH_MAX} hooks, its bound; the rest wait for the next`);
-    for (const doc_id of doc_ids) touch(doc_id);
+  let end = WEBHOOK_FLUSH_MAX;
+  while (end < hooks.length && hooks[end].doc_id === hooks[end - 1].doc_id) end++;
+  const batch = hooks.slice(0, end), rest = hooks.slice(end);
+  if (rest.length) {
+    console.error(`webhooks: a flush takes ${WEBHOOK_FLUSH_MAX} hooks, its bound; ${rest.length} wait for the next`);
+    for (const { doc_id } of rest) touch(doc_id);
   }
-  for (let i = 0; i < hooks.length; i += WEBHOOK_PARALLEL) {
+  for (let i = 0; i < batch.length; i += WEBHOOK_PARALLEL) {
     // Each hook on its own: one sheet whose keys cannot be read, or one row
     // the database refuses, must not silence every hook after it.
     await Promise.all(
-      hooks.slice(i, i + WEBHOOK_PARALLEL).map(async (hook) => {
+      batch.slice(i, i + WEBHOOK_PARALLEL).map(async (hook) => {
         try {
           spend(hook.sheet_id, "webhooks", 1, 0, "change the sheet less often");
         } catch (err) {
@@ -6193,7 +6197,7 @@ const alertHeadline = (rows: Row[], diff: { added: Row[]; removed: number } | nu
     : plural(rows.length, "row");
 };
 
-export const sendAlertEmail = async (
+const sendAlertEmail = async (
   to: string,
   sheet_id: string,
   name: string,
@@ -6205,6 +6209,7 @@ export const sendAlertEmail = async (
   const headline = alertHeadline(rows, diff);
   const res = await fetch("https://api.resend.com/emails", {
     method: "POST",
+    signal: AbortSignal.timeout(10_000),
     headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       to,
@@ -6223,9 +6228,13 @@ export const sendAlertEmail = async (
         `https://sheets.scrap.land/${sheet_id}`,
       ].join("\n"),
     }),
-  });
+  }).catch(reason);
+  if (typeof res === "string") {
+    console.error(`alert ${sheet_id}: the post to api.resend.com failed:`, res);
+    return `the post to api.resend.com failed: ${res}`;
+  }
   if (res.ok) return "sent";
-  const detail = await res.text();
+  const detail = await res.text().catch(reason);
   console.error(`alert ${sheet_id}: resend refused the message:`, res.status, detail);
   return `resend refused it with ${res.status}: ${detail.slice(0, 200)}`;
 };
@@ -6669,7 +6678,7 @@ export const pollTimer = setInterval(() => {
   pollOnce().finally(() => polling = false);
 }, 15_000);
 
-export const sendDigestEmail = async (
+const sendDigestEmail = async (
   to: string,
   runs: { sheet_id: string; name: string; body: string }[],
 ): Promise<string> => {
@@ -6682,6 +6691,7 @@ export const sendDigestEmail = async (
   };
   const res = await fetch("https://api.resend.com/emails", {
     method: "POST",
+    signal: AbortSignal.timeout(10_000),
     headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       to,
@@ -6689,9 +6699,13 @@ export const sendDigestEmail = async (
       subject: `Your alert digest: ${runs.length} change${runs.length === 1 ? "" : "s"}`,
       text: [...runs.map(line), ``, `https://sheets.scrap.land/`].join("\n"),
     }),
-  });
+  }).catch(reason);
+  if (typeof res === "string") {
+    console.error(`alert digest for ${to}: the post to api.resend.com failed:`, res);
+    return `the post to api.resend.com failed: ${res}`;
+  }
   if (res.ok) return "sent";
-  const detail = await res.text();
+  const detail = await res.text().catch(reason);
   console.error(`alert digest for ${to}: resend refused the message:`, res.status, detail);
   return `resend refused it with ${res.status}: ${detail.slice(0, 200)}`;
 };
@@ -6739,8 +6753,17 @@ app.get("/proxy", async (c) => {
   try {
     const res = await safeFetch(url);
     const contentType = res.headers.get("content-type") || "application/octet-stream";
-    const body = await res.text();
+    const raw = await readBody(res);
+    const body = new TextDecoder().decode(raw);
     if (!res.ok) return c.json(fetchFailure(url, {}, res, body), 502);
+    if (raw.byteLength > BODY_CAP) {
+      bad(502, "That response is too large to pass on.", {
+        Received: `at least ${raw.byteLength} bytes`,
+        Expected: `at most ${BODY_CAP} bytes`,
+        Source: url,
+        Fix: "ask the host for fewer rows",
+      });
+    }
     return c.text(body, res.status as 200, {
       "Content-Type": contentType,
       "X-Proxy-Status": String(res.status),
@@ -6911,6 +6934,7 @@ app.use("*", async (c, next) => {
 // check below is what refuses a refusal, not the throw. POST /net/:id is not
 // here and cannot be: it is registered before the auth middlewares, so this
 // runs for GET /net/:id alone, and a delivery is its own row on net anyway.
+// A pre-flight writes its own row, before it sends.
 const AUDITED = new Set([
   "/sheet/:id",
   "/export/:id",
@@ -6923,6 +6947,7 @@ const AUDITED = new Set([
   "/library/:id/secret",
   "/library/:id/hook",
   "/library/:id/webhook",
+  "/library/:id/run",
   "/codex/:id",
   "/codex/:id/preview",
   "/codex-db/:id",
@@ -8187,13 +8212,12 @@ app.post("/library/:id/link", async (c) => {
   return c.json({ data: { token } });
 });
 
-// The signing secret for one net sheet, plus a shell line that sends a signed
-// delivery. Owner-only: the secret is what stands between the sheet and anyone
-// who learns its id, so it may not travel with the document the way a share
-// link does.
 /** The role this account holds on a sheet, or a 403 naming what it needs. */
 const assertSheetEditor = async (c: Context, sheet_id: string, verb: string): Promise<void> => {
-  const role = await syncRole({ usr_id: c.get("usr_id") ?? null, share: null }, sheet_id.split(":")[1] ?? "");
+  const role = await syncRole(
+    { usr_id: c.get("usr_id") ?? null, share: null },
+    sheet_id.split(":").slice(1).join(":"),
+  );
   if (role !== "owner" && role !== "editor") {
     bad(403, `You cannot ${verb} ${sheet_id}.`, {
       Received: role ? `${role} access` : "no access",
@@ -8208,8 +8232,8 @@ const assertSheetEditor = async (c: Context, sheet_id: string, verb: string): Pr
 //
 // The first thing a new feed did was wait for the poller to fail. This is the
 // poller's own request, once, now: the same safeFetch, the same secret
-// resolution, the same body cap -- and nothing written. The answer is the
-// preview, so the sheet is saved knowing what it will get.
+// resolution, the same body cap -- and nothing written but the audit row. The
+// answer is the preview, so the sheet is saved knowing what it will get.
 //
 // One request, whatever the sheet's `page_by` says: the question a pre-flight
 // answers is whether this url, these headers and this body come back with
@@ -8257,6 +8281,9 @@ app.post("/library/:id/preflight", async (c) => {
     ? undefined
     : (await resolveSecrets(sheet_id, { body: body.replaceAll("{{cursor}}", "") }).catch(cannotBuild)).body;
   const host = new URL(url).hostname;
+  // Before the request and not in AUDITED: a host that redirects into our own
+  // network is refused after the sheet's secrets have already left.
+  await record(sheet_id, c.get("usr_id"), "POST /library/:id/preflight", c.get("via") ?? "jwt");
   const started = Date.now();
   const res = await safeFetch(url, sending, method, sendingBody).catch((err) => {
     if (err instanceof HTTPException) throw err;
@@ -8279,7 +8306,7 @@ app.post("/library/:id/preflight", async (c) => {
 
 // --- run now
 //
-// Pre-flight above makes the request and writes nothing. This runs the sheet's
+// Pre-flight above makes the request and stores no run. This runs the sheet's
 // own poll -- the secrets, the paging, the cursor, the retry and the row it
 // lands -- through the very function the 15-second tick calls, so what comes
 // back is the run and not a preview of one. Those two functions set the sheet's
@@ -8501,6 +8528,10 @@ app.delete("/library/:id/webhook", async (c) => {
   return c.json(null, 200);
 });
 
+// The signing secret for one net sheet, plus a shell line that sends a signed
+// delivery. Owner-only: the secret is what stands between the sheet and anyone
+// who learns its id, so it may not travel with the document the way a share
+// link does.
 app.get("/library/:id/hook", async (c) => {
   const sheet_id = c.req.param("id");
   await assertSheetOwner(c, sheet_id);
@@ -8762,9 +8793,6 @@ app.delete("/library/:id/secret", async (c) => {
   return c.json(null, 200);
 });
 
-// CSV Import - parse CSV and create a new table sheet
-// --- import/export
-
 // --- import
 //
 // A CSV becomes a table in two steps, so the guess is seen before it is kept:
@@ -8891,6 +8919,15 @@ const parseDelimited = (
       }
     }
 
+    if (inQuotes) {
+      bad(400, `Line ${rowLine} of that file opens a quote and never closes it.`, {
+        Received: show(text.slice(start, start + 200)),
+        Expected: 'a closing " before the file ends',
+        Source: `line ${rowLine} of ${source}`,
+        Fix: 'quote the whole field and double each " inside it',
+      });
+    }
+
     // Don't forget the last field/row
     if (currentField || currentRow.length > 0) push(text.length);
 
@@ -8930,7 +8967,8 @@ const parseDelimited = (
   const inferType = (values: string[]): string => {
     const filled = values.filter((val) => val.trim());
     if (!filled.length) return "text";
-    if (filled.every((val) => !isNaN(Number(val)))) return "num";
+    // A zero-padded value is a code, such as the zip 02134, and a number would drop its zeros.
+    if (filled.every((val) => !isNaN(Number(val)) && !/^\s*[-+]?0\d/.test(val))) return "num";
     if (filled.every((val) => ["true", "false", "t", "f", "1", "0", "yes", "no"].includes(val.toLowerCase())))
       return "bool";
     // Options in first-seen order. A comma inside an option cannot occur: the
@@ -9131,7 +9169,7 @@ const csvCell = (val: unknown): string => {
 // octets. Folding counts bytes but must cut on codepoints: splitting a UTF-8
 // sequence in half turns an emoji into two replacement characters.
 const icsLine = (name: string, val: string): string => {
-  const line = `${name}:${val.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/([;,])/g, "\\$1")}`;
+  const line = `${name}:${val.replace(/\\/g, "\\\\").replace(/\r\n?|\n/g, "\\n").replace(/([;,])/g, "\\$1")}`;
   const parts: string[] = [];
   let part = "", used = 0;
   for (const ch of line) {
@@ -9512,7 +9550,7 @@ app.get(`/export/:id{.+\\.(${Object.keys(EXPORTS).join("|")})}`, async (c) => {
 
 // The zip is built whole in memory, so this is sized to the server, far under
 // the 4 GB past which a zip needs the zip64 records zipMembers refuses.
-export const WORKSPACE_BYTES_MAX = 64 * 1024 * 1024;
+const WORKSPACE_BYTES_MAX = 64 * 1024 * 1024;
 
 // Every sheet the caller owns, as one stored (method 0) zip. A table is its
 // .csv export; any other sheet is its document's data[0], the settings, never
@@ -10261,7 +10299,7 @@ app.get("/codex/:id", async (c) => {
         name: col.name,
         type: "text",
         key: col.name,
-      })); // TODO:
+      })); // TODO: A connected database's columns read with their own types, not all as text.
       return c.json({ data: [cols, ...rows] }, 200);
     }
     case "codex-scrapsheets": {
@@ -10513,15 +10551,7 @@ app.get("/codex/:id/preview", async (c) => {
 
 app.post("/codex-db/:id", async (c) => {
   const sheet_id = `codex-db:${c.req.param("id")}`;
-  const role = await syncRole({ usr_id: c.get("usr_id") ?? null, share: null }, c.req.param("id"));
-  if (role !== "owner" && role !== "editor") {
-    bad(403, `You cannot set the connection behind ${sheet_id}.`, {
-      Received: role ? `${role} access` : "no access",
-      Expected: "owner or editor access",
-      Source: "sheet_usr, for this account and this sheet",
-      Fix: `ask an owner to run POST /library/${sheet_id}/share with your email and role editor`,
-    });
-  }
+  await assertSheetEditor(c, sheet_id, "set the connection behind");
   const { dsn } = await jsonBody(c);
   if (typeof dsn !== "string" || !dsn) {
     bad(400, `A connection is a DSN string.`, {
@@ -10546,84 +10576,6 @@ app.post("/codex-db/:id", async (c) => {
       )
   `;
   return c.json(null, 200);
-});
-
-app.get("/codex/:id/connect", async (c) => {
-  const sheet_id = c.req.param("id");
-  const [type, doc_id] = sheet_id.split(":");
-  const { provider } = c.req.query();
-
-  // Verify user has access to this codex
-  const [access] = await sql`
-    select true from sheet_usr
-    where sheet_id = ${`codex-${type}:${doc_id}`}
-      and usr_id = ${c.get("usr_id")}
-  `;
-
-  if (!access) {
-    bad(403, `That codex is not shared with you.`, {
-      Expected: `membership of codex-${type}:${doc_id} for usr ${c.get("usr_id")}`,
-      Received: "no row",
-      Source: "sheet_usr membership",
-      Fix: "ask an owner to share the codex with you",
-    });
-  }
-
-  // For now, only support direct PostgreSQL connection strings
-  // Future: add OAuth flows for Google Sheets, Airtable, etc.
-  switch (provider || type) {
-    case "db":
-    case "postgres":
-    case "postgresql":
-      return c.json({
-        provider: "postgresql",
-        method: "dsn",
-        instructions: "POST a PostgreSQL connection string (DSN) to /codex-db/:id",
-        example: "postgresql://user:pass@host:5432/database",
-        connect_url: `/codex-db/${doc_id}`,
-      }, 200);
-
-    case "google-sheets":
-    case "airtable":
-    case "notion":
-      // Placeholder for future OAuth providers
-      return c.json({
-        provider,
-        method: "oauth",
-        status: "not_implemented",
-        message: `OAuth integration with ${provider} is coming soon.`,
-      }, 501);
-
-    default:
-      return c.json({
-        available_providers: [
-          { id: "postgresql", name: "PostgreSQL", status: "available" },
-          { id: "google-sheets", name: "Google Sheets", status: "coming_soon" },
-          { id: "airtable", name: "Airtable", status: "coming_soon" },
-          { id: "notion", name: "Notion", status: "coming_soon" },
-        ],
-      }, 200);
-  }
-});
-
-app.get("/codex/:id/callback", (c) => {
-  // OAuth callback handler - placeholder for future OAuth flows
-  const { provider, code, state: _state } = c.req.query();
-
-  if (!provider || !code) {
-    bad(400, `That callback is missing half of what it needs.`, {
-      Expected: `both "provider" and "code" query parameters`,
-      Received: `provider=${JSON.stringify(provider ?? null)} code=${code ? "(present)" : "(missing)"}`,
-      Source: "this request's query string",
-      Fix: "start the flow at GET /codex/:id/connect",
-    });
-  }
-
-  // For now, return not implemented
-  return c.json({
-    error: "oauth_not_implemented",
-    message: `OAuth callback for ${provider} is not yet implemented.`,
-  }, 501);
 });
 
 app.get("/portal/:id", async (c) => {
@@ -11003,7 +10955,11 @@ app.post("/mcp/:id", async (c) => {
       }
       // Outside the try: a tool that ran is not an error because its row did
       // not land, and a row that cannot land is a 500 like everywhere else.
-      await record(c.req.param("id"), c.get("usr_id"), `mcp ${msg.params?.name}`, "mcp");
+      // On the sheet the call named, which is the one its owner watches.
+      const target = "sheet_id" in (tool.inputSchema.properties as object)
+        ? mcpSheetId(c, msg.params?.arguments ?? {})
+        : c.req.param("id");
+      await record(target, c.get("usr_id"), `mcp ${msg.params?.name}`, "mcp");
       return rpc({ content: [{ type: "text", text: JSON.stringify(out) }], structuredContent: out, isError: false });
     }
     // One resource per sheet the caller may list, and reading one is the csv
