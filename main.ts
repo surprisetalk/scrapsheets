@@ -11064,4 +11064,23 @@ app.post("/mcp/:id", async (c) => {
 });
 app.all("/mcp/:id", (c) => c.body(null, 405, { Allow: "POST" }));
 
+// On SIGTERM deno serve stops listening and then waits for the event loop, which the timers here never let empty, so
+// systemd killed it 90 s later. Every loaded document is saved first: a change reaches storage up to 100 ms late.
+if (import.meta.main) {
+  Deno.addSignalListener("SIGTERM", () => {
+    setTimeout(() => {
+      console.error(
+        "Expected the documents to be saved within 3 s of SIGTERM, received no answer from storage. " +
+          "Source: automerge.flush(). Fix: check the disk that holds data/automerge.",
+      );
+      Deno.exit(1);
+    }, 3_000);
+    const loaded = Object.values(automerge.handles).filter((hand) => hand.isReady()).map((hand) => hand.documentId);
+    Promise.all([automerge.flush(loaded), errorLogged()]).then(() => Deno.exit(0), (err) => {
+      console.error("SIGTERM: the documents were not saved:", err);
+      Deno.exit(1);
+    });
+  });
+}
+
 export default app;

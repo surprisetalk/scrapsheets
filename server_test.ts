@@ -100,6 +100,25 @@ const writeCells = async (jwt: string, sheet_id: string, cells: unknown[]) => {
   return (await res.json()).result;
 };
 
+Deno.test("deno serve main.ts exits on SIGTERM, whatever timers it runs", async () => {
+  const server = new Deno.Command(Deno.execPath(), {
+    args: ["serve", "--allow-all", "--cached-only", "--no-check", "--host=127.0.0.1", "--port=0", "main.ts"],
+    stdin: "null",
+    stdout: "null",
+    stderr: "piped",
+  }).spawn();
+  // The one bound: a server that never listens or never stops ends here, by a signal and not by its own exit.
+  const hung = setTimeout(() => server.kill("SIGKILL"), 30_000);
+  let said = "";
+  for await (const text of server.stderr.pipeThrough(new TextDecoderStream())) {
+    if (!said.includes("Listening on") && (said + text).includes("Listening on")) server.kill("SIGTERM");
+    said += text;
+  }
+  const { code, signal } = await server.status;
+  clearTimeout(hung);
+  assertEquals({ code, signal }, { code: 0, signal: null }, said);
+});
+
 Deno.test(async function allTests(t) {
   const stack = await boot();
 
