@@ -60,7 +60,7 @@ const glueSource = async (deps: Record<string, unknown>) => {
     [],
     "src/index.html imports a name the glue harness does not supply; add it to `deps` in glue_harness.ts",
   );
-  return `const { ${names.join(", ")} } = deps;\n${body}`;
+  return `const { ${[...names, "setTimeout"].join(", ")} } = deps;\n${body}`;
 };
 
 /** An automerge handle, as much of one as src/index.html asks for. No
@@ -256,7 +256,15 @@ export const glue = async (
   // The handle the page was last given for each document, so a test can ask
   // what a real handle would answer.
   const handles: Record<string, ReturnType<typeof fakeHandle>> = {};
+  // The page's own, so close() ends a poll that plans its next run. Looked up late, for holdTimers.
+  let closed = false;
   const deps: Record<string, unknown> = {
+    setTimeout: (...args: Parameters<typeof setTimeout>) => {
+      if (closed) return;
+      const id = globalThis.setTimeout(...args);
+      timers.push(id);
+      return id;
+    },
     ...pageExports,
     ...sqlExports,
     ...watching,
@@ -465,12 +473,13 @@ export const glue = async (
       adapter.receiveMessage(cbor.encode({ type: "sync", senderId: "s", targetId: "t", documentId, data }));
       await settle();
     },
-    // The intervals the page started, and nothing else. `dom.window.close()`
+    // The timers the page started, and nothing else. `dom.window.close()`
     // does not stop jsdom's animation frames, so a frame the page has already
     // asked for fires against a closed window and throws reading `location` off
     // it -- uncatchably, from a timer. `boot` leaves its window open for the
     // same reason, and an idle jsdom costs a timer nobody is watching.
     close: () => {
+      closed = true;
       for (const id of timers) clearInterval(id as number);
       define("setInterval", realInterval);
     },
