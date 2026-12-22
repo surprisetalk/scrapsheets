@@ -5489,6 +5489,8 @@ Deno.test(async function allTests(t) {
       `/sheet/table:${hand.documentId}`,
     );
     assertEquals([head["0"].check, row], [{ max: 1e18 }, { n: 1e18 }], "and a read answers it");
+    // The key scan reads every cell before a sheet goes public.
+    await post(jwt, `/library/table:${hand.documentId}/public`, { public: true });
   });
 
   await t.step("run now: a runaway interval must not break freshness for the whole account", async () => {

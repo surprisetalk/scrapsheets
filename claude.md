@@ -74,6 +74,8 @@ A change that breaks one of these is a bug even if the suite is green. The detai
   JSON body. Tests wait on `errorLogged()`, never on a sleep.
 - **No refusal is an oracle.** A signature refusal never prints the secret, the expected digest, or how close a guess
   was.
+- **A query is a stranger's code.** AlaSQL compiles it to JavaScript, so every engine goes through `register()`, whose
+  `confine()` passes one select of known parts. Never call `new Function` or a second `alasql` on a query's text.
 - **One engine, two hosts.** `src/sql.mjs` runs on the server (`npm:alasql`) and in the page (`/alasql.mjs`), and a
   query means the same in both.
 - **Rows are keyed by column name at every boundary**: `GET`/`POST /sheet/:id`, every export, every MCP tool. `col.key`

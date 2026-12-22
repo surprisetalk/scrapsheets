@@ -7248,7 +7248,7 @@ const assertNoKeys = async (sheet_id: string, personal: boolean): Promise<void> 
     });
   const data = await automerge
     .find<{ data: unknown }>(doc_id as AnyDocumentId)
-    .then((hand) => hand.doc()?.data)
+    .then((hand) => numbered(hand.doc()?.data))
     .catch(unscannable);
   if (!Array.isArray(data)) return unscannable();
   const cols = Object.values((data[0] ?? {}) as Row<Col>);
@@ -8923,9 +8923,10 @@ const parseDelimited = (
         } else if (char === delimiter) {
           currentRow.push(currentField);
           currentField = "";
-        } else if (char === "\n" || (char === "\r" && nextChar === "\n")) {
+        } else if (char === "\n" || (char === "\r" && nextChar !== "\r")) {
+          // A doubled return, as Windows text mode writes, ends the row once.
           push(i);
-          if (char === "\r") i++; // Skip \n in \r\n
+          if (char === "\r" && nextChar === "\n") i++;
           start = i + 1;
           rowLine = ++line;
         } else if (char !== "\r") {

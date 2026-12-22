@@ -3242,6 +3242,13 @@ Deno.test(async function allTests(t) {
     assertEquals(open.status, 400, openSaid);
     assert(openSaid.includes("Line 2") && openSaid.includes("never closes"), openSaid);
 
+    // A bare carriage return ends a row, and a doubled one ends it once.
+    for (const text of ["a,b\r1,2\r3,4", "a,b\r\r\n1,2\r\r\n3,4\r\r\n"]) {
+      const { sheet_id: returns_id } = await (await importCsv(text)).json();
+      const rows = (await get<unknown[]>(jwt, `/sheet/${returns_id}`)).slice(1);
+      assertEquals(rows, [{ a: 1, b: 2 }, { a: 3, b: 4 }], JSON.stringify(text));
+    }
+
     // A quote opens a field only at its start, as in a paste: two inch marks do not pair up across lines.
     const inches = await importCsv('item,size\nbolt,6"\nnut,8" x 4"\n');
     const { sheet_id: inches_id } = await inches.json();

@@ -678,15 +678,21 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   distance to every centroid overflows. `closest()` is the one distance for both.
 - Samplers: `sample_uniform`, `sample_normal`, `sample_triangular`, read back by `percentile()`. Never `Math.random`:
   each call seeds mulberry32 from an FNV-1a hash of the whole call. A non-finite draw is refused.
-- Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; a
-  `series()` counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its
-  synonyms, one `date_add()` or `date_trunc()` of either). A subquery in a from clause (after `from`, `join` or a
-  from-clause `,`) is one row to the product around it when a `SHEET()` or a `series()` sits in its own top-level from
-  clause, it has no top-level `group by`, `union`, `except` or `intersect`, and every select item holds an `AGGREGATES`
-  call, no `over`, and no name `namesIn()` reads outside the calls; every ref inside it multiplies into its own product,
-  checked on its own. `AGGREGATES` is AlaSQL's grammar aggregators plus every `alasql.aggr` key after `register()`;
-  `examples_test.ts` holds it a superset of both engines'. `checkResultColumns()` turns a silent undefined column into
-  an error; `nearest()` backs every "did you mean".
+- A query is a stranger's code, and AlaSQL compiles it to JavaScript text. `confine()` in `register()` wraps
+  `alasql.parse`: `checkParts()` passes one select made of the kinds in `PARTS`, with no quote, backslash or line break
+  in a name. AlaSQL's file, URL and table readers are deleted, its statement cache is off, `->` reads own fields only,
+  and a method call, an `into`, a `with` and a second statement are refused. A new kind of expression needs a name in
+  `PARTS` and a hostile case in "a query is one select of data".
+- Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; the
+  arms of the statement's own `union all` add, and any other set operator multiplies; `range()` is refused; a `series()`
+  counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its synonyms, one
+  `date_add()` or `date_trunc()` of either). A subquery in a from clause (after `from`, `join` or a from-clause `,`) is
+  one row to the product around it when a `SHEET()` or a `series()` sits in its own top-level from clause, it has no
+  top-level `group by`, `union`, `except` or `intersect`, and every select item holds an `AGGREGATES` call, no `over`,
+  and no name `namesIn()` reads outside the calls; every ref inside it multiplies into its own product, checked on its
+  own. `AGGREGATES` is AlaSQL's grammar aggregators plus every `alasql.aggr` key after `register()`; `examples_test.ts`
+  holds it a superset of both engines'. `checkResultColumns()` turns a silent undefined column into an error;
+  `nearest()` backs every "did you mean".
 - AlaSQL gotchas: a `group by` expression sees an empty row, so bin in a subquery first. A throw inside a from-clause
   subquery is discarded; `formatQueryError()` restores it. `min()` / `max()` drop text. `total`, `store` and `class`
   will not parse bare. A `min()` or `max()` of two or more arguments is the scalar, not the aggregate. Never patch
@@ -1100,6 +1106,11 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 - **payment** — marketplace transactions.
 
 ## TODO
+
+- TODO: A query runs in a process that holds no secret, so a hole in the engine reaches nothing.
+  1. Run `ala()` in a `Worker` with `deno: { permissions: "none" }`, which needs `--unstable-worker-options` in the
+     `serve` task. `confine()` stays: it is the only guard on the page.
+  2. End the worker at `MAX_QUERY_MS`. That also stops a runaway query, which now holds the one thread past its 504.
 
 A queue, not a history. An item with one code site is a `TODO:` comment at that site.
 
