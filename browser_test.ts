@@ -5,9 +5,8 @@
 // The tests that drove a real Chrome are gone. What they proved about the query
 // engine now lives in examples_test.ts, which runs the page's own vendored
 // alasql in-process against every bundled sheet; what they proved about pure
-// view logic lives in tests/MainTest.elm. What nothing covers any more is the
-// boot itself -- Elm initializing, the automerge WASM resolving, a cell being
-// typed into -- and that is a real hole, not an oversight.
+// view logic lives in tests/MainTest.elm. The boot itself
+// is page_test.ts's and glue_test.ts's, under jsdom.
 import { assert, assertEquals } from "@std/assert";
 import { serveDir } from "@std/http/file-server";
 import { CANONICAL_TYPES, CHART_KINDS, CHECK_KEYS, COLUMN_TYPES, MINOR_UNITS, MONEY_SHAPE } from "./src/sql.mjs";
@@ -141,11 +140,11 @@ Deno.test("index.html has correct WASM initialization", async () => {
 });
 
 Deno.test("index.html imports names its modules actually export", async () => {
-  // src/index.html is the one file with no runtime coverage: nothing boots it,
-  // so a name that was never exported in the first place fails as a blank page
-  // rather than as a test. The other direction -- a name used here and never
-  // imported -- is the scope analysis in the next test, which catches it as a
-  // free identifier whether it is called or merely read.
+  // glue_harness.ts merges page.mjs and sql.mjs into one scope, so a name
+  // imported from the wrong one of the two passes there and is a blank page in a
+  // browser. This checks each module by itself. The other direction -- a name
+  // used here and never imported -- is the scope analysis in the next test,
+  // which catches it as a free identifier whether it is called or merely read.
   const html = await Deno.readTextFile(dir + "src/index.html");
   const imports = [...html.matchAll(/import\s*\{([^}]+)\}\s*from\s*"(\/[^"]+\.mjs)"/g)];
   assert(imports.length >= 2, `expected index.html to import from local modules, found ${imports.length}`);

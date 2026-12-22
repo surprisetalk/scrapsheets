@@ -218,7 +218,8 @@ export const API_BASE = "https://sheets-api.scrap.land";
  * went through our proxy — which is what decides who to blame for a 4xx.
  */
 export const httpTarget = (url, qs = {}, origin = "") => {
-  const full = url + "?" + new URLSearchParams(qs);
+  const query = String(new URLSearchParams(qs));
+  const full = query ? url + (url.includes("?") ? "&" : "?") + query : url;
   const viaProxy = !url.startsWith(origin) && !url.startsWith(API_BASE);
   return { url: viaProxy ? `${API_BASE}/proxy?url=${encodeURIComponent(full)}` : full, full, viaProxy };
 };
@@ -353,7 +354,6 @@ const VOLATILE =
 
 export const sheets = (alasql, shelf, find, heads, codex) => {
   const rows = new Map();
-  const types = new Map();
   // JSON.stringify([id, code]) -> { deps: [[sheet id, heads]], depth, answer }
   const cached = new Map();
   // A bundled document ships with the build and never changes under it.
@@ -374,14 +374,6 @@ export const sheets = (alasql, shelf, find, heads, codex) => {
     if (cb) res = cb(res, idx, query);
     return res;
   };
-
-  // What each loaded sheet's columns are called: the declared type row for a
-  // table, and whatever the rows carry for a query. checkCells and rewriteUnpivot
-  // both read names rather than types.
-  const columnsOf = () =>
-    Object.fromEntries(
-      [...rows].map(([id, rs]) => [id, types.get(id) ?? Object.keys(rs?.[0] ?? {}).map((name) => ({ name }))]),
-    );
 
   // The preview route is the page's door to a connected database, as sheet() is the
   // server's: the same filters, under the account's token. `codex(url)` answers the
@@ -429,10 +421,6 @@ export const sheets = (alasql, shelf, find, heads, codex) => {
     }
     return data;
   };
-
-  /** Every column the referenced sheets actually have: what a typo'd column
-   * name gets matched against. */
-  const columns = () => [...new Set([...rows.values()].flatMap((rs) => Object.keys(rs?.[0] ?? {})))];
 
   // `reads` collects what this run read, nested runs included: every document
   // and its heads, the longest chain of refs below, and whether any statement
@@ -535,14 +523,16 @@ export const sheets = (alasql, shelf, find, heads, codex) => {
     reads.volatile ||= VOLATILE.test(query);
     const { sql: out, ids, cells } = describing ? { sql: "", ids: [describing], cells: [] } : scanRefs(query);
     const { docs, colsOf } = await loadRefs(ids, opts);
-    // The declared type row, kept beside the rows: it is what names the columns
-    // for unpivot and what describe reports.
-    for (const id of Object.keys(colsOf)) if (id.startsWith("table:")) types.set(id, colsOf[id]);
+    // Off this run's sheets alone, as the server reads them: `rows` holds every
+    // sheet the page has loaded, and one of those is no evidence about this query.
+    const nameToType = Object.fromEntries(Object.values(colsOf).flatMap((cs) => cs.map((c) => [c.name, c.type])));
+    // What a typo'd column name gets matched against.
+    const known = Object.keys(nameToType);
 
     if (describing) {
       return {
         columns: DESCRIBE_COLUMNS.map((name) => ({ columnid: name })),
-        data: describeRows(describing, colsOf[describing], rows.get(describing)),
+        data: describeRows(describing, colsOf[describing], docs[describing]),
       };
     }
     const loaded = loadedOf(docs);
@@ -550,7 +540,7 @@ export const sheets = (alasql, shelf, find, heads, codex) => {
       stages,
       "plan",
       loaded,
-      () => planQuery(out, cells, Object.fromEntries(rows), columnsOf()),
+      () => planQuery(out, cells, docs, colsOf),
       () => loaded,
     );
     const result = await timed(stages, "engine", loaded, async () => {
@@ -580,7 +570,7 @@ export const sheets = (alasql, shelf, find, heads, codex) => {
     if (profiling !== undefined) {
       // The query's own answer is still checked: a profile of a refused query
       // is a profile of nothing, and both hosts must refuse the same thing.
-      checkResultColumns(answer.columns, answer.data, columns(), query);
+      checkResultColumns(answer.columns, answer.data, known, query);
       return { columns: PROFILE_COLUMNS.map((name) => ({ columnid: name })), data: profileRows(stages, docs, started) };
     }
     // Every column carries the type its select item produced, which is the map
@@ -589,19 +579,17 @@ export const sheets = (alasql, shelf, find, heads, codex) => {
     // column selectTypes declines carries no type, and the caller decides what
     // that means: "text" for a referenced sheet above, the query document's own
     // declared cols in src/index.html.
-    const known = Object.fromEntries([...types.values()].flatMap((cs) => cs.map((c) => [c.name, c.type])));
-    const typed = selectTypes(query, known);
+    const typed = selectTypes(query, nameToType);
     return {
       ...answer,
-      columns: answer.columns.map((c) => ({ ...c, type: typed[c.columnid] ?? known[c.columnid] })),
+      known,
+      columns: answer.columns.map((c) => ({ ...c, type: typed[c.columnid] ?? nameToType[c.columnid] })),
     };
   };
 
   return {
     runSql,
-    columns,
     rows: (id) => rows.get(id),
-    types: (id) => types.get(id),
   };
 };
 

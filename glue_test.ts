@@ -19,9 +19,9 @@
 import { assert, assertEquals } from "@std/assert";
 import { decodeHeads } from "@automerge/automerge-repo";
 import { EXAMPLES } from "./src/examples.mjs";
-import { editAdvice, sheets } from "./src/page.mjs";
+import { editAdvice, PORTALS, sheets } from "./src/page.mjs";
 import { El, until } from "./page_harness.ts";
-import { glue } from "./glue_harness.ts";
+import { glue, holdTimers } from "./glue_harness.ts";
 
 // The paging mode is a field on the document like any other, and the inputs
 // beside it -- the page parameter, the cursor path -- follow whatever the
@@ -284,11 +284,6 @@ Deno.test({
   },
 });
 
-// A held arrangement exists because the document would not take it. Once the
-// document does -- an owner granted this browser editor access -- the document
-// is the truth again, and the server says so the only way it can: its next
-// sync frame carries the head this browser wrote. Refusals are remembered for
-// one open of the sheet, not the whole session, or the grant is never tried.
 // Opening a sheet stamps when, on the stored library entry, and only for a
 // sheet the library already lists: a sheet opened from somebody's link is not
 // thereby yours. A bundled sheet gets a stored entry of this one field.
@@ -350,6 +345,11 @@ Deno.test({
   },
 });
 
+// A held arrangement exists because the document would not take it. Once the
+// document does -- an owner granted this browser editor access -- the document
+// is the truth again, and the server says so the only way it can: its next
+// sync frame carries the head this browser wrote. Refusals are remembered for
+// one open of the sheet, not the whole session, or the grant is never tried.
 Deno.test({
   name: "a held arrangement is dropped once the document takes one",
   sanitizeOps: false,
@@ -562,6 +562,150 @@ Deno.test({
     await page.settle(320);
     assertEquals(runs, 3, "neither the sort nor a change after the sheet closed asks the engine anything");
     page.close();
+  },
+});
+
+// Leaving a sheet stops what it had running, and an answer to a question the page
+// has since replaced draws nothing. Each late answer here is a promise the test
+// holds, and each timer of a second or more fires only when the test says so.
+Deno.test({
+  name: "a sheet left behind stops its socket and its poll, and a late answer never draws over a newer one",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const timers = holdTimers();
+    const table = (cell: string) => ({ type: "table", data: [[{ name: "a", type: "text", key: "0" }], { "0": cell }] });
+    const late = () => Promise.withResolvers<Record<string, unknown>>();
+    const [slow1, slow2, slow3] = [late(), late(), late()];
+    // An answer the engine has, held back until the test opens its gate.
+    const gates: Record<string, PromiseWithResolvers<void>> = {};
+    const ran: string[] = [];
+    const page = await glue("http://localhost/net-socket:feed1", {
+      stored: { user: { usr_id: "u1", jwt: "a-token" } },
+      docs: {
+        feed1: { type: "net-socket", data: [{ url: "wss://feed.example/ticks" }] },
+        slow1: slow1.promise,
+        slow2: slow2.promise,
+        slow3: slow3.promise,
+        plain1: table("plain cell"),
+        q1: { type: "query", data: [{ lang: "sql", code: "select 1 as n", cols: {} }] },
+      },
+      respond: (url) => ({ data: url.includes("/net/") ? [[]] : [] }),
+      watching: {
+        sheets: (...args: Parameters<typeof sheets>) => {
+          const made = sheets(...args);
+          const run = made.runSql as (...a: unknown[]) => Promise<unknown>;
+          return {
+            ...made,
+            runSql: async (...q: unknown[]) => {
+              ran.push(q[0] as string);
+              try {
+                return await run(...q);
+              } finally {
+                await gates[q[0] as string]?.promise;
+              }
+            },
+          };
+        },
+      },
+    });
+    const open = () => page.sockets.filter((s) => !s.closed).map((s) => s.url);
+    const feed = "wss://feed.example/ticks";
+    const polls = () => timers.count(10_000);
+    assertEquals([open(), polls()], [[feed], 1], "the feed opens one socket and one poll");
+
+    // A fork selects its copy without going through the address bar.
+    await page.click(page.all("button").find((b) => b.textContent === "fork"));
+    assertEquals([open(), polls()], [[feed], 1], "the fork's own socket and poll replace the source's");
+
+    await page.go("/table:slow1");
+    assertEquals([open(), polls()], [[], 0], "leaving stops both while the next sheet is still being found");
+    await page.go("/table:countries");
+    slow1.resolve(table("late cell"));
+    await page.settle();
+    assert(page.text().includes("Norway"), "the sheet the url names stays drawn");
+    assert(!page.text().includes("late cell"), "and the sheet found after the page moved on is not drawn over it");
+
+    // Back before the find answers: the feed left is still on screen, and live again.
+    await page.go("/net-socket:feed1");
+    await page.go("/table:slow2");
+    await page.go("/net-socket:feed1");
+    assertEquals([open(), polls()], [[feed], 1], "coming back to a sheet left a moment ago starts its feed again");
+    slow2.resolve(table("late cell"));
+    await page.settle();
+    assertEquals(open(), [feed], "and the find given up on does not close it");
+
+    // A sheet the page makes for itself outranks a find it was waiting on.
+    await page.go("/table:plain1");
+    await page.go("/table:slow3");
+    await page.click(page.all("button").find((b) => b.textContent === "fork"));
+    slow3.resolve(table("late cell"));
+    await page.settle();
+    assertEquals(page.path(), "table:made2", "the fork is open");
+    assert(!page.text().includes("late cell"), "and a find that answers after it was made does not draw over it");
+
+    // No handle to write to: said, not dropped.
+    await page.go("/table:nobody");
+    const cell = page.all("td").find((td) => td.textContent === "plain cell");
+    assert(cell, "the last sheet that opened is still drawn");
+    for (const type of ["mouseenter", "click", "dblclick"]) await page.fire(cell, type);
+    await page.type_(page.all("#new-cell")[0], "typed into nothing");
+    assert(page.text().includes("handle to write an edit to"), `the lost edit is said: ${page.text().slice(-300)}`);
+
+    // A portal reconnects when its socket drops, and only while it is open. A
+    // browser reports a close() of the page's own as 1005.
+    const portal = `/portal:${PORTALS[0]}`;
+    await page.go(portal);
+    const dropped = page.sockets.at(-1)!;
+    assert(dropped.url.endsWith(`${portal.replace(":", "/")}/sync`), `the portal's socket, got ${dropped.url}`);
+    dropped.onclose?.({ code: 1006 });
+    assertEquals(timers.count(1000), 1, "a dropped portal waits to connect again");
+    await page.go("/table:countries");
+    timers.fire(1000);
+    assertEquals(open().filter((url) => url !== dropped.url), [], "and gives up once the page has left it");
+    assertEquals(page.sockets.at(-1), dropped, "so nothing connects again");
+    await page.go(portal);
+    const left = page.sockets.at(-1)!;
+    await page.go("/table:countries");
+    left.onclose?.({ code: 1005 });
+    assertEquals(
+      [left.closed, timers.count(1000), timers.count(10_000)],
+      [true, 0, 0],
+      "leaving closes the socket for good, and takes its connection timeout with it",
+    );
+
+    // Two runs of one query, answered in the wrong order.
+    const drawn = (value: string) => page.all("td").some((td) => td.textContent?.trim() === value);
+    const ask = async (code: string) => {
+      await page.type_(page.all("#code")[0], code);
+      await until(page.settle, `the run of ${code}`, () => ran.includes(code));
+    };
+    await page.go("/query:q1");
+    const older = "select 111 as n";
+    gates[older] = Promise.withResolvers();
+    await ask(older);
+    await ask("select 222 as n");
+    await until(page.settle, "the newer answer", () => drawn("222"));
+    gates[older].resolve();
+    await page.settle();
+    assert(drawn("222") && !drawn("111"), "an older run that answers last is dropped");
+
+    // The columns a query is checked against are those of the sheets it read, not
+    // of every sheet the page has read.
+    await ask("select population from @table:countries");
+    await until(page.settle, "the countries", () => page.all("tbody tr").length > 100);
+    await ask("select population from @table:plain1");
+    await until(page.settle, "the refusal", () => page.text().includes('No column named "population"'));
+
+    const refused = "select nope from @table:countries";
+    gates[refused] = Promise.withResolvers();
+    await ask(refused);
+    await page.go("/table:countries");
+    gates[refused].resolve();
+    await page.settle();
+    assert(!page.text().includes('"nope"'), "a refusal for the sheet just left reaches no banner");
+    page.close();
+    timers.release();
   },
 });
 

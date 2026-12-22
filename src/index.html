@@ -24,11 +24,7 @@
       }
     </script>
     <script type="module">
-      // Initialize Automerge WASM first
       import { decodeSyncMessage, getHistory, initializeWasm, view } from "@automerge/automerge";
-      await initializeWasm(fetch("/automerge.wasm"));
-
-      // Import Automerge packages
       import { cbor, decodeHeads, Presence, Repo } from "@automerge/automerge-repo";
       import { IndexedDBStorageAdapter } from "/automerge-repo-idb.mjs";
       import { BrowserWebSocketClientAdapter } from "/automerge-repo-ws.mjs";
@@ -63,6 +59,7 @@
         formatQueryError,
         KMEANS_DIMS,
         kmeansSql,
+        MAX_QUERY_MS,
         profileRef,
         register,
         rfmSql,
@@ -70,9 +67,25 @@
       import alasql from "/alasql.mjs";
       // The same host the fetches use, over the scheme a socket takes.
       const WS_BASE = API_BASE.replace(/^http/, "ws");
-      // Was a CDN <script> that defined a global. Keep the global so query code
-      // and the browser tests can reach it the same way.
-      globalThis.alasql = alasql;
+      // NOTE: This `fetch` shadows the browser's, so no request here can go out with no timeout. Alternative: a helper with its own name. It costs a check that every call uses it.
+      // NOTE: One bound, eight times the longest a query may run, for a slow feed's run or a slow upload too. Alternative: a bound per route. It costs a number per route to keep true.
+      const FETCH_MS = 8 * MAX_QUERY_MS;
+      const fetch = (url, init, ms = FETCH_MS) => {
+        const stop = new AbortController();
+        const { method = "GET" } = init ?? {};
+        // Reading the body is bounded too, and a finished request ignores the
+        // abort. No query string: one can hold a filter's value or an address.
+        setTimeout(() =>
+          stop.abort(
+            new Error(
+              `Expected an answer from ${url.split("?")[0]} within ${ms / 1000} s, received none. ` +
+                `Source: the network, or a server too busy to answer. Fix: check the connection, then try again.` +
+                (method === "GET" ? "" : " The server may still have done it, so look before you repeat it: a second import makes a second sheet."),
+            ),
+          ), ms);
+        return globalThis.fetch(url, { ...init, signal: stop.signal });
+      };
+      const errorText = async (res) => httpErrorDetail(await res.text(), res.headers.get("Content-Type") ?? "");
 
       function debounce(func, timeout = 300) {
         let timer;
@@ -115,6 +128,9 @@
       // it is out of scope exactly when the handler runs.
       let app;
       try {
+        // Before anything touches a document, and in here so that a WASM file that
+        // never arrives is said on the page.
+        await initializeWasm(fetch("/automerge.wasm"));
         app = Elm.Main.init({
           node: document.getElementById("elm"),
           flags: {
@@ -240,9 +256,11 @@
         app.ports.updateLibrary.subscribe(catchy(({ id, data }) => Library.set(id, data), 'updateLibrary'));
 
         // Query editor autocomplete
+        const tracked = new WeakSet();
         const setupQueryEditorTracking = () => {
           const codeEditor = document.getElementById('code');
-          if (!codeEditor) return;
+          if (!codeEditor || tracked.has(codeEditor)) return;
+          tracked.add(codeEditor);
 
           // Track cursor position on input and selection change
           const reportState = () => {
@@ -340,9 +358,7 @@
 
         // Re-setup editor tracking when DOM changes (e.g., navigating to a query)
         const observer = new MutationObserver(() => {
-          if (document.getElementById('code')) {
-            setupQueryEditorTracking();
-          }
+          setupQueryEditorTracking();
           const modal = topModal();
           if (modal && !mounted) {
             opener = document.activeElement === document.body && lastFocused?.isConnected
@@ -368,9 +384,11 @@
         app.ports.copyToClipboard.subscribe(async (text) => {
           try {
             await navigator.clipboard.writeText(text);
-            debug.log('Copied to clipboard:', text.substring(0, 50) + '...');
           } catch (err) {
             debug.error('Failed to copy:', err);
+            app.ports.docErrored.send(
+              `Nothing was copied: the browser refused the clipboard write (${err?.message ?? err}). Click the page, then copy again.`,
+            );
           }
         });
 
@@ -421,9 +439,7 @@
             );
             if (!res.ok)
               throw new Error(
-                `Could not read feed health (${res.status}): ${
-                  httpErrorDetail(await res.text(), res.headers.get("Content-Type") ?? "")
-                }`,
+                `Could not read feed health (${res.status}): ${await errorText(res)}`,
               );
             const { data } = await res.json();
             // data[0] is the column list, as every paged read sends it.
@@ -446,13 +462,11 @@
             try {
               const res = await fetch(`${API_BASE}/library/lineage`, {
                 headers: { Authorization: `Bearer ${token}` },
-                // The edit is held until this answers; a stalled socket otherwise
-                // holds it for as long as the browser keeps the request open.
-                signal: AbortSignal.timeout(10000),
-              });
+                // The edit is held until this answers, so it waits less than most.
+              }, 10_000);
               if (!res.ok)
                 return unknown(
-                  `the read failed (${res.status}): ${httpErrorDetail(await res.text(), res.headers.get("Content-Type") ?? "")}`,
+                  `the read failed (${res.status}): ${await errorText(res)}`,
                 );
               const { data } = await res.json();
               // data[0] is the column list, as every sheet read sends it.
@@ -471,7 +485,7 @@
           // answer out of order, and `docQueried` names the sheet, not the table.
           let previewing = null;
           const codexRefusal = async (res) =>
-            `the read failed (${res.status}): ${httpErrorDetail(await res.text(), res.headers.get("Content-Type") ?? "")}`;
+            `the read failed (${res.status}): ${await errorText(res)}`;
           const loadCodex = async (id) => {
             // A list read starts the sheet over, and a preview in flight is not its answer.
             previewing = null;
@@ -534,9 +548,7 @@
               body: JSON.stringify({ url, headers, method, body }),
             });
             if (!res.ok) {
-              const error = httpErrorDetail(await res.text(), res.headers.get("Content-Type") ?? "") ||
-                `The test failed (${res.status}).`;
-              return app.ports.preflightLoaded.send({ id, data: { error } });
+              return app.ports.preflightLoaded.send({ id, data: { error: await errorText(res) } });
             }
             const { data } = await res.json();
             app.ports.preflightLoaded.send({ id, data });
@@ -622,9 +634,7 @@
               body: "{}",
             });
             if (!res.ok) {
-              const error = httpErrorDetail(await res.text(), res.headers.get("Content-Type") ?? "") ||
-                `The run failed (${res.status}).`;
-              return app.ports.runLoaded.send({ id, data: { error } });
+              return app.ports.runLoaded.send({ id, data: { error: await errorText(res) } });
             }
             const { data } = await res.json();
             app.ports.runLoaded.send({ id, data });
@@ -651,12 +661,7 @@
               // A reader or a buyer holds no share: the list answers 403, and
               // the panel says so in place of the banner.
               if (res.status === 403 && noShare) return null;
-              if (!res.ok) {
-                throw new Error(
-                  httpErrorDetail(await res.text(), res.headers.get("Content-Type") ?? "") ||
-                    `${method} ${path} failed (${res.status}).`,
-                );
-              }
+              if (!res.ok) throw new Error(await errorText(res));
               return await res.json();
             };
 
@@ -702,13 +707,8 @@
                 method: "POST",
                 headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
                 body: JSON.stringify({ email, role }),
-                signal: AbortSignal.timeout(10000),
-              });
-              if (!res.ok) {
-                const error = httpErrorDetail(await res.text(), res.headers.get("Content-Type") ?? "") ||
-                  `POST /library/${id}/share failed (${res.status}).`;
-                throw Object.assign(new Error(error), { status: res.status });
-              }
+              }, 10_000);
+              if (!res.ok) throw Object.assign(new Error(await errorText(res)), { status: res.status });
             };
             app.ports.sharedMany.send({ ids, email, ...(await shareMany(ids, send, Library.get())) });
           }, 'shareMany'));
@@ -770,14 +770,6 @@
             (token ? `?auth=Bearer%20${encodeURIComponent(token)}` : "") +
             (linkPass ? `&pass=${encodeURIComponent(linkPass)}` : "");
 
-          // Track sync connection status
-          const syncStatus = {
-            connected: false,
-            lastError: null,
-            attempts: 0,
-          };
-
-          debug.log('Initializing repo with sync URL:', syncUrl);
           const networkAdapter = new BrowserWebSocketClientAdapter(syncUrl);
 
           // The sync server refuses a viewer's write with a `type: "error"`
@@ -858,32 +850,6 @@
             network: [networkAdapter],
           });
 
-          // Log repo events if available
-          if (repo.on) {
-            repo.on('document', ({ handle }) => {
-              debug.log('Repo received document:', handle.documentId);
-            });
-          }
-
-          // Expose debug info globally for console access
-          window.__scrapsheets = {
-            repo,
-            syncStatus,
-            Library,
-            getDocState: (id) => {
-              const [type, doc_id] = id.split(':');
-              const inLibrary = Library.get()[id];
-              return {
-                id,
-                type,
-                doc_id,
-                inLibrary: !!inLibrary,
-                libraryEntry: inLibrary,
-                repoHandles: repo.handles ? Object.keys(repo.handles) : 'N/A',
-              };
-            },
-          };
-
           let sheet;
           // The change listener on the open sheet's handle, so the next open
           // takes it off: `repo.find` hands back the same handle every time,
@@ -904,42 +870,40 @@
             }, Math.max(0, cellAt + PRESENCE_CELL_MS - Date.now()));
           });
 
-          const setupDragDrop = () => {
-            document.body.addEventListener("dragover", (e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              e.dataTransfer.dropEffect = "copy";
-              document.body.classList.add("drag-over");
-            });
-            document.body.addEventListener("dragleave", (e) => {
+          document.body.addEventListener("dragover", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = "copy";
+            document.body.classList.add("drag-over");
+          });
+          document.body.addEventListener("dragleave", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            document.body.classList.remove("drag-over");
+          });
+          document.body.addEventListener(
+            "drop",
+            catchy(async (e) => {
               e.preventDefault();
               e.stopPropagation();
               document.body.classList.remove("drag-over");
-            });
-            document.body.addEventListener(
-              "drop",
-              catchy(async (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                document.body.classList.remove("drag-over");
-                const files = Array.from(e.dataTransfer.files).filter(
-                  (file) => file.type === "text/csv" || file.name.endsWith(".csv"),
+              const files = Array.from(e.dataTransfer.files);
+              // Dropped text carries no file.
+              if (!files.length) return;
+              const [file] = files;
+              // One preview and one pending file: a second would replace the first.
+              if (files.length > 1 || !(file.type === "text/csv" || /\.csv$/i.test(file.name)))
+                throw new Error(
+                  `Expected one .csv file, received ${files.map((f) => f.name).join(", ")}. Source: the files dropped on the page. Fix: drop one CSV file.`,
                 );
-                // The same import the file input asks for. This used to parse the
-                // CSV here and make the sheet with `repo.create`, which meant a
-                // dropped file and a chosen one produced two different sheets --
-                // one this browser owned and one the server did -- off two
-                // different parsers.
-                for (const file of files) await uploadCsv(file.name, await file.text());
-              }, "drop"),
-            );
-          };
-          if (document.readyState === "loading") {
-            document.addEventListener(
-              "DOMContentLoaded",
-              setupDragDrop,
-            );
-          } else { setupDragDrop(); }
+              // The same import the file input asks for. This used to parse the
+              // CSV here and make the sheet with `repo.create`, which meant a
+              // dropped file and a chosen one produced two different sheets --
+              // one this browser owned and one the server did -- off two
+              // different parsers.
+              await uploadCsv(file.name, await file.text());
+            }, "drop"),
+          );
 
           alasql.options.modifier = "RECORDSET";
           register(alasql);
@@ -958,7 +922,7 @@
           }
           // The resolver lives in /page.mjs so a test can drive it: everything it
           // needs from this file is the library map and a way to find a document.
-          const { runSql, columns: sheetColumns } = sheets(
+          const { runSql } = sheets(
             alasql,
             Library.get,
             (doc_id) => repo.find(doc_id).then(async (h) => (await h.whenReady?.(), h.doc())),
@@ -1015,8 +979,14 @@
             }
           };
           alasql.from.HTTP = (url, qs = {}) => alasql.fn.http(url, qs).res;
+          // Two runs can overlap, and the older can answer last: a far table or a
+          // document still loading is slow. Only the newest answer lands, and only
+          // while its sheet is open.
+          let started = 0, landed = 0;
           const queryDoc = debounce(
             async (id, { code, lang, cols: cols_ = {} }) => {
+              const mine = ++started;
+              const late = () => id !== lastRun.id || mine < landed;
               // runSql fills it with every sheet the run read, nested runs included.
               const reads = { deps: new Map(), depth: 0, volatile: false };
               try {
@@ -1031,7 +1001,7 @@
                           const [k, v] = p.includes("=") ? p.split("=") : ["", p];
                           return ((r[k] ||= []).push(v), r);
                         },
-                        { "": [].join(" ") },
+                        { "": "" },
                       ) ?? { "": null };
                     // describe and explain are answered by runSql itself, the
                     // same way the server answers them, and are the two
@@ -1039,8 +1009,10 @@
                     // they skip the column check. explain has already run it
                     // over the query's own answer.
                     const answered = describeRef(code) || profileRef(code);
-                    const { columns: cols, data: rows } = await runSql(code, params, [], reads);
-                    if (!answered) checkResultColumns(cols, rows, sheetColumns(), code);
+                    const { columns: cols, data: rows, known } = await runSql(code, params, [], reads);
+                    if (!answered) checkResultColumns(cols, rows, known, code);
+                    if (late()) return;
+                    landed = mine;
                     app.ports.docQueried.send({
                       id,
                       data: [
@@ -1061,8 +1033,9 @@
                     throw new Error(`Unsupported query language: ${lang}`);
                 }
               } catch (error) {
-                const formatted = formatQueryError(error, code);
-                app.ports.docErrored.send(formatted);
+                if (late()) return;
+                landed = mine;
+                app.ports.docErrored.send(formatQueryError(error, code));
               }
               // A refused run too: a fix to a sheet it read is how it comes right.
               follow(id, reads.deps);
@@ -1153,14 +1126,32 @@
             if (handles.some((handle, i) => handle.heads().join() !== deps.get(ids[i]))) refresh();
           }, "follow");
 
-          let ws;
-          let netInterval;
+          // What the open sheet has running: its socket, its poll, and the two
+          // timers a portal's socket waits on.
+          let ws, netInterval, retryTimer, portalTimeout;
+          // True once a sheet's feed was stopped to look for the next one, until
+          // a sheet is drawn.
+          let left = false;
+          const closeLive = () => {
+            clearInterval(netInterval);
+            clearTimeout(retryTimer);
+            clearTimeout(portalTimeout);
+            // A close() of ours reports 1005, which a portal's onclose would
+            // read as a drop and connect again.
+            if (ws) ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+            ws?.close();
+            ws = null;
+          };
           const storedThumb = (id, doc) => {
             if (Stored.get("library")[id])
               Library.set(id, { thumb: docThumb(doc) });
           };
           const storedThumbDebounced = debounce(storedThumb, 500);
+          // Counts every sheet asked for or drawn, so a find that answers after
+          // the page moved on knows it is late: a find can take 21 s.
+          let navigation = 0;
           const selectDoc = catchy(async (id, sheetHandle) => {
+            navigation++;
             const [type, doc_id] = id.split(":");
             refused.delete(doc_id);
             debug.log('selectDoc:', id);
@@ -1178,6 +1169,8 @@
             cellTimer = null;
             app.ports.peersChanged.send({ id: "", data: [] });
             unfollow();
+            closeLive();
+            left = false;
 
             const libraryEntry = Library.get()[id];
             // A codex sheet's document is its database, read over GET /codex/:id.
@@ -1288,7 +1281,7 @@
               const maxRetries = 5;
               const connect = () => {
                 ws = new WebSocket(portalUrl);
-                const portalTimeout = setTimeout(() => {
+                portalTimeout = setTimeout(() => {
                   app.ports.docErrored.send("Live data connection timed out. Try refreshing.");
                   ws?.close();
                 }, 10000);
@@ -1314,7 +1307,7 @@
                   if (retries < maxRetries) {
                     const delay = Math.min(1000 * 2 ** retries, 30000);
                     retries++;
-                    setTimeout(connect, delay);
+                    retryTimer = setTimeout(connect, delay);
                   } else {
                     app.ports.docErrored.send("Live data connection lost.");
                   }
@@ -1340,10 +1333,7 @@
                 });
                 if (!res.ok) {
                   throw new Error(
-                    `Could not load net data (${res.status}): ${httpErrorDetail(
-                      await res.text(),
-                      res.headers.get("Content-Type") ?? "",
-                    )}`,
+                    `Could not load net data (${res.status}): ${await errorText(res)}`,
                   );
                 }
                 const body = await res.json();
@@ -1379,9 +1369,7 @@
                   // health, and that is not a failure of anything.
                   if (!res.ok && res.status !== 403)
                     throw new Error(
-                      `Could not report the socket (${res.status}): ${
-                        httpErrorDetail(await res.text(), res.headers.get("Content-Type") ?? "")
-                      }`,
+                      `Could not report the socket (${res.status}): ${await errorText(res)}`,
                     );
                 }, 'reportSocket');
                 if (/^wss?:\/\//.test(url)) {
@@ -1403,10 +1391,16 @@
           }, 'selectDoc');
 
           const changeId = catchy(async (id) => {
+            const mine = ++navigation;
             const [, doc_id = ""] = id.split(":");
-            if (doc_id === sheet?.documentId) return;
-            ws?.close?.();
-            clearInterval(netInterval);
+            if (doc_id === sheet?.documentId) {
+              // Back before the next sheet was found: this one is still drawn,
+              // with its feed stopped.
+              if (left) await selectDoc(id, sheet);
+              return;
+            }
+            closeLive();
+            left = true;
 
             debug.log('changeId:', id);
 
@@ -1446,12 +1440,9 @@
               }
               return null;
             };
-            try {
-              sheet = await findWithTimeout();
-            } catch (err) {
-              debug.warn('repo.find failed:', err.message);
-              sheet = null;
-            }
+            const found = await findWithTimeout();
+            if (mine !== navigation) return;
+            sheet = found;
 
             // A locked link whose password was wrong refuses the handshake, and
             // that 401 is unreadable from script -- so the sheet simply never
@@ -1472,11 +1463,6 @@
           app.ports.newDoc.subscribe(
             catchy(async ({ name, type, data }) => {
               debug.log('newDoc:', { type, name });
-
-              if (!repo) {
-                app.ports.docErrored.send('Sync not initialized. Please refresh.');
-                return;
-              }
 
               // Elm cannot import src/sql.mjs, so the palette sends the columns
               // it guessed and the statement is written here. What lands is an
@@ -1499,18 +1485,11 @@
               }
 
               // Create document and wait for it to be ready
-              sheet = repo.create({ type, data });
-              if (!sheet) {
-                app.ports.docErrored.send('Failed to create document.');
-                return;
-              }
-
-              const id = `${type}:${sheet.documentId}`;
+              const made = repo.create({ type, data });
+              const id = `${type}:${made.documentId}`;
               debug.log('Created:', id);
 
-              if (sheet.whenReady) {
-                await sheet.whenReady();
-              }
+              await made.whenReady?.();
 
               // Save to localStorage and register with server
               Library.set(id, { name: name ?? "", tags: [] });
@@ -1522,7 +1501,8 @@
 
               // Load document without page reload (key fix: keeps sheet handle in memory)
               window.history.pushState({}, '', `/${id}`);
-              await selectDoc(id, sheet);
+              sheet = made;
+              await selectDoc(id, made);
             }, 'newDoc'),
           );
 
@@ -1731,11 +1711,7 @@
               body: formData,
             });
             if (!res.ok) {
-              app.ports.docErrored.send(
-                `CSV import failed: ${
-                  httpErrorDetail(await res.text(), res.headers.get("Content-Type") ?? "") || res.statusText
-                }`,
-              );
+              app.ports.docErrored.send(`CSV import failed: ${await errorText(res)}`);
               return null;
             }
             return await res.json();
@@ -1821,7 +1797,7 @@
               app.ports.docErrored.send(
                 res.ok
                   ? `Verification email sent to ${email} — check your inbox to set a password.`
-                  : 'Signup failed. Please try again.',
+                  : `Signup failed (${res.status}): ${await errorText(res)}`,
               );
             } catch (err) {
               app.ports.authResult.send({});
@@ -1838,8 +1814,13 @@
                 body: JSON.stringify({ email, password }),
               });
               if (!res.ok) {
-                app.ports.authResult.send({ error: 'Invalid email or password.' });
-                app.ports.docErrored.send('Invalid email or password.');
+                // 401 is the only answer that read the account, and it says the same
+                // thing whether or not there is one.
+                const error = res.status === 401
+                  ? 'Invalid email or password.'
+                  : `Login failed (${res.status}): ${await errorText(res)}`;
+                app.ports.authResult.send({ error });
+                app.ports.docErrored.send(error);
                 return;
               }
               const { data } = await res.json();
@@ -1929,7 +1910,11 @@
                 if (type === "query") runQuery(id, d.data[0]);
                 return;
               }
-              if (!sheet) return;
+              if (!sheet)
+                throw new Error(
+                  `Expected the open sheet's automerge handle to write an edit to, received none for ${id}. ` +
+                    `Source: changeDoc. Fix: reload the page and type it again.`,
+                );
               sheet.change((d) => applyPatches(d.data, patches));
               // Advice: the write stays, since a socket edit cannot be refused.
               const data = sheet.doc().data;

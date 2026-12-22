@@ -427,10 +427,6 @@ th:hover {
   background: #f6f6f6;
 }
 
-tr.subtotal em.blank {
-  font-style: italic;
-}
-
 @media (min-width: 768px) {
   body > div {
     grid-template-columns: 1fr auto;
@@ -441,7 +437,7 @@ tr.subtotal em.blank {
   }
 }
 
-@media (max-width: 768px) {
+@media (max-width: 767.98px) {
   body > div {
     grid-template-rows: 1fr auto;
   }

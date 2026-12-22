@@ -1989,6 +1989,15 @@ Deno.test("only a third-party url goes through the proxy", () => {
   const theirs = httpTarget("https://export.arxiv.org/api/query", { search_query: "all:" }, "http://localhost");
   assertEquals(theirs.viaProxy, true);
   assert(theirs.url.startsWith(`${API_BASE}/proxy?url=`), theirs.url);
+  // A url that brings its own query keeps it, and one with none gains no "?".
+  assertEquals(
+    [
+      httpTarget("https://api.example.com/s?q=cats").full,
+      httpTarget("https://api.example.com/s?q=cats", { page: 2 }).full,
+      httpTarget("https://api.example.com/s").full,
+    ],
+    ["https://api.example.com/s?q=cats", "https://api.example.com/s?q=cats&page=2", "https://api.example.com/s"],
+  );
   // The whole target, query string included, is encoded into one parameter --
   // splitting it would let the second parameter escape into the proxy's own.
   assertEquals(
@@ -2571,14 +2580,31 @@ Deno.test("a table whose cells contradict their column type is refused as it loa
   }
 });
 
-Deno.test("the resolver remembers the columns a typo should be matched against", async () => {
-  const engine = resolver();
-  await engine.runSql("select 1 from @table:countries", { "": null });
-  const columns = engine.columns();
+Deno.test("a run answers the columns a typo should be matched against, its own sheets' and no others", async () => {
+  const sheet = (name: string, type: string) => ({
+    doc: { type: "table", data: [[{ key: "0", name, type }], { 0: 7 }] },
+  });
+  const engine = sheets(
+    alasql,
+    () => ({ ...shelf, "table:a": sheet("code", "int"), "table:c": sheet("code", "text") } as Record<string, unknown>),
+    () => Promise.resolve(undefined),
+  );
+  const { known } = await engine.runSql("select 1 from @table:countries", { "": null });
   for (const name of ["name", "code", "region", "population"])
-    assert(columns.includes(name), `expected ${name} among ${columns.join(", ")}`);
+    assert(known.includes(name), `expected ${name} among ${known.join(", ")}`);
   assertEquals(engine.rows("table:countries")?.length, 198);
-  assertEquals(engine.types("table:countries")?.length, 8);
+  assertEquals(known.length, 8);
+
+  // The same engine, as the page keeps one: what an earlier run read types and
+  // excuses nothing in a later one.
+  await engine.runSql("select code from @table:c", { "": null });
+  const later = await engine.runSql("select code from @table:a", { "": null });
+  assertEquals([later.known, later.columns[0].type], [["code"], "int"]);
+  await assertRejects(
+    () => engine.runSql("explain select population from @table:a", { "": null }),
+    Error,
+    'No column named "population"',
+  );
 });
 
 Deno.test("a query result carries the type its select list produced, not its name's", async () => {

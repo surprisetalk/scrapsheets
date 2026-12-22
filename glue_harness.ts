@@ -30,11 +30,10 @@ import { compiled, dir, El, ensureDist, globalize, Ports, until } from "./page_h
 // that reads the sync server's refusal off the wire. This runs that file's own
 // `<script type="module">` over the same jsdom.
 //
-// Three things are stubbed and only three: `initializeWasm`, the `Repo`, and its
-// storage — everything that would need a network or a WASM document. The
-// websocket adapter is the genuine vendored class, because what the refusal hook
-// does is override one of its methods, and a stub would prove nothing about
-// that.
+// Stubbed: `initializeWasm`, the `Repo` and its storage, `fetch`, `WebSocket` and
+// `setInterval`. The websocket adapter is the genuine vendored class, because
+// what the refusal hook does is override one of its methods, and a stub would
+// prove nothing about that.
 
 /** src/index.html's module script, with its imports turned into a destructure of
  * what the harness supplies. jsdom does not run `type="module"`, and Deno cannot
@@ -59,7 +58,7 @@ const glueSource = async (deps: Record<string, unknown>) => {
   assertEquals(
     names.filter((name) => !(name in deps)),
     [],
-    "src/index.html imports a name the glue harness does not supply; add it to `deps` in page_test.ts",
+    "src/index.html imports a name the glue harness does not supply; add it to `deps` in glue_harness.ts",
   );
   return `const { ${names.join(", ")} } = deps;\n${body}`;
 };
@@ -99,6 +98,37 @@ const fakeHandle = (documentId: string, doc: Record<string, unknown>) => {
   return handle;
 };
 
+/** Holds every timer of a second or more until the test fires it, so a race or a
+ * timeout is played in the order the test names and never waits on a clock. Call
+ * it before `glue()`, and `release` it after `close()`. */
+export const holdTimers = () => {
+  const real = { setTimeout, clearTimeout, setInterval, clearInterval };
+  const held = new Map<number, { ms: number; run: () => void }>();
+  // Past any id Deno hands out in a test run.
+  let next = 1e9;
+  const hold =
+    (later: typeof setTimeout | typeof setInterval, repeats: boolean) =>
+    (fn: (...a: unknown[]) => void, ms = 0, ...a: unknown[]) => {
+      if (ms < 1000) return later(fn, ms, ...a);
+      const id = ++next;
+      held.set(id, { ms, run: () => (repeats || held.delete(id), fn(...a)) });
+      return id;
+    };
+  const drop = (clear: typeof clearTimeout) => (id?: number) => (held.delete(id as number) || clear(id));
+  Object.assign(globalThis, {
+    setTimeout: hold(setTimeout, false),
+    clearTimeout: drop(clearTimeout),
+    setInterval: hold(setInterval, true),
+    clearInterval: drop(clearInterval),
+  });
+  const of = (ms: number) => [...held.values()].filter((timer) => timer.ms === ms);
+  return {
+    count: (ms: number) => of(ms).length,
+    fire: (ms: number) => of(ms).forEach((timer) => timer.run()),
+    release: () => Object.assign(globalThis, real),
+  };
+};
+
 /** Two ends of one in-memory wire, for two real repos in one test. */
 class Pipe extends NetworkAdapter {
   other!: Pipe;
@@ -122,18 +152,21 @@ export const glue = async (
   url: string,
   {
     stored = {},
-    docs = {} as Record<string, Record<string, unknown>>,
+    // A document that is a promise is one the repo is still looking for.
+    docs = {} as Record<string, Record<string, unknown> | Promise<Record<string, unknown>>>,
     // What a test wants to watch rather than replace: whatever is named here
     // wins over the real export of the same name.
     watching = {} as Record<string, unknown>,
-    // What the API answers: a `Response` is used as it is, anything else is sent
-    // back as a JSON 200. `{ data: [] }` is the shape the freshness poll reads,
+    // What the API answers: a `Response` is used as it is, a promise is the
+    // answer still on its way, and anything else is sent back as a JSON 200. `{ data: [] }` is the shape the freshness poll reads,
     // which every page makes whether a test cares or not.
     respond = (_url: string, _init?: RequestInit): unknown => ({ data: [] }),
     // Automerge itself, rather than a stub of it. Slower, and the only way to
     // find out whether a patch means the same thing to a real document as it
     // does to a plain object.
     realRepo = false,
+    // The page's own debug lines, which `localStorage.debug` turns on.
+    verbose = false,
   } = {},
 ) => {
   await ensureDist();
@@ -147,6 +180,7 @@ export const glue = async (
   globalize(w);
   for (const [key, value] of Object.entries(stored))
     (w.localStorage as Storage).setItem(`scrapsheets-${key}`, JSON.stringify(value));
+  if (verbose) (w.localStorage as Storage).setItem("debug", "scrapsheets");
 
   // Nothing here talks to the API. Every request is recorded so a test can say
   // what the page asked for, and `respond` says what it hears back.
@@ -163,7 +197,7 @@ export const glue = async (
       body: typeof init?.body === "string" ? JSON.parse(init.body) : (init?.body ?? null),
     });
     const answer = respond(url, init);
-    if (answer instanceof Response) return Promise.resolve(answer);
+    if (answer instanceof Response || answer instanceof Promise) return Promise.resolve(answer);
     return Promise.resolve(
       new Response(JSON.stringify(answer ?? { data: [] }), {
         status: 200,
@@ -173,8 +207,13 @@ export const glue = async (
   });
   // A net-socket sheet opens one of these to watch a feed. Recorded so a test
   // can say what was opened and then say what happened to it.
-  const sockets: { url: string; onopen?: () => void; onclose?: () => void; onerror?: () => void; closed: boolean }[] =
-    [];
+  const sockets: {
+    url: string;
+    onopen?: () => void;
+    onclose?: (e?: { code: number }) => void;
+    onerror?: () => void;
+    closed: boolean;
+  }[] = [];
   define(
     "WebSocket",
     class {
@@ -182,7 +221,7 @@ export const glue = async (
       readyState = 0;
       closed = false;
       onopen?: () => void;
-      onclose?: () => void;
+      onclose?: (e?: { code: number }) => void;
       onerror?: () => void;
       constructor(url: string) {
         this.url = url;
@@ -248,8 +287,10 @@ export const glue = async (
         }
         on() {}
         find(doc_id: string) {
-          if (!docs[doc_id]) return Promise.resolve(null);
-          handles[doc_id] ??= fakeHandle(doc_id, docs[doc_id]);
+          const doc = docs[doc_id];
+          if (!doc) return Promise.resolve(null);
+          if (doc instanceof Promise) return doc.then((found) => (handles[doc_id] ??= fakeHandle(doc_id, found)));
+          handles[doc_id] ??= fakeHandle(doc_id, doc);
           return Promise.resolve(handles[doc_id]);
         }
         create(doc: Record<string, unknown>) {
@@ -268,8 +309,8 @@ export const glue = async (
   // jsdom's File implements no `text()`, and src/index.html's drop handler reads
   // one. Everything else about the file is jsdom's, because Elm reads it with
   // jsdom's FileReader and that will not take a foreign Blob.
-  const csvFile = (name: string, content: string) => {
-    const file = new dom.window.File([content], name, { type: "text/csv" });
+  const csvFile = (name: string, content: string, type = "text/csv") => {
+    const file = new dom.window.File([content], name, { type });
     if (typeof (file as unknown as { text?: unknown }).text !== "function")
       Object.defineProperty(file, "text", { value: () => Promise.resolve(content) });
     return file;
@@ -353,11 +394,14 @@ export const glue = async (
       );
     },
     /** A file dropped on the page, which src/index.html handles itself. jsdom
-     * builds no `dataTransfer`, so the handler is given the one it reads.
+     * builds no `dataTransfer`, so the handler is given the one it reads. An
+     * operating system that knows no type for a name gives the file an empty one.
      */
-    dropFile: async (name: string, content: string) => {
+    dropFile: async (name: string, content: string, { type = "text/csv", beside = [] as string[] } = {}) => {
       const event = new dom.window.Event("drop", { bubbles: true });
-      Object.defineProperty(event, "dataTransfer", { value: { files: [csvFile(name, content)] } });
+      Object.defineProperty(event, "dataTransfer", {
+        value: { files: [csvFile(name, content, type), ...beside.map((also) => csvFile(also, content, type))] },
+      });
       const before = { asked: asked.length, text: doc.body.textContent };
       dom.window.document.body.dispatchEvent(event);
       await until(

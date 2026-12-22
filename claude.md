@@ -110,8 +110,9 @@ that file. Keep the jsdom pairs even in boots: `grep -c "await boot(" page_test.
 - `page_harness.ts` — shared by the four jsdom files: compiled Elm, window globals, `boot`, `rendered()`, `until`,
   `settle(ms)`, the page-side engine. Refuses a `dist` older than `src`.
 - `glue_harness.ts` — `glue()` runs `index.html`'s module script over jsdom with `fetch` and `WebSocket` recorded.
-  `docs` hands it a synced document. `realRepo` swaps in real automerge. `deps` supplies every name `index.html`
-  imports, under its own spelling; a renamed import is refused.
+  `holdTimers()` holds every timer of a second or more until the test fires it: play a race or a timeout with it and a
+  promise in `docs` or `respond`, never with a wait. `docs` hands it a synced document. `realRepo` swaps in real
+  automerge. `deps` supplies every name `index.html` imports, under its own spelling; a renamed import is refused.
 - `browser_test.ts` — no browser. `dist` is fresh, `index.html` wires the WASM and import map, every root-absolute asset
   is in `_redirects`, imports resolve, nothing reaches a CDN. Lints `index.html`'s module script and `src/sw.js` through
   `deno lint` (`BROWSER_GLOBALS` is the allowlist). Holds the language-boundary copies equal (see Invariants).
@@ -650,6 +651,9 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   `depth` stays under `MAX_REF_DEPTH`. `VOLATILE` tests the raw text with string literals blanked, and a statement it
   matches is never cached, nor is a query that reads through one, nor a refusal. `QUERY_CACHE_MAX` bounds the map. With
   no `heads`, nothing is cached. `index.html` passes the ready handle's `heads().join()`.
+- A run is typed and checked against the sheets it read alone, as on the server: `runSql` answers their column names as
+  `known`. Runs can overlap, so `queryDoc` drops an answer or a refusal older than the last one that landed, or for a
+  sheet no longer open.
 - The open query follows what it read. `queryDoc` passes `runSql` its own `reads`. After every run, a refused one
   included, `follow(id, reads.deps)` puts `refresh` on the `change` of each handle that is neither the open sheet nor a
   shelf document, after `unfollow` takes the last run's off. `follow` calls `refresh` at once when a followed handle's
@@ -658,6 +662,10 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   after its sheet closed follows nothing. Past `FOLLOW_MAX` (`src/page.mjs`) nothing is followed, and the refusal
   reaches `docErrored` after the answer lands. `selectDoc` takes off `watched` and the followed set before either early
   return, so the library and the shop listen to nothing.
+- Every request in `index.html` goes through its own `fetch`, which shadows the browser's and stops at `FETCH_MS`.
+- `changeId` and `selectDoc` count `navigation`, so a find that answers after the page moved on draws nothing.
+  `closeLive` stops the open sheet's socket, poll and retry timers; `left` restarts them when the reader comes back
+  before the next sheet was found.
 - The editor draws the code as the textarea's child text, never `A.value`. A peer's code reaches a typed editor through
   the glue's `onChange`, only while the editor still shows the code from before the change (`shownCode`).
 - Completion: `completionTrigger`, `completionRef`, `completionAt`. Columns come through the `columnsFor` /
@@ -838,7 +846,7 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   `run when a feed it reads changes`) writes through `InputChange AlertUpstream`. The alert branch is `D.map5` over a
   `D.map7`, `cron`, `timezone`, `business_day` and `upstream`.
 - Alert snooze: `snoozedUntil`, `isoStamp`; stamps compare as text.
-- Import: `CsvImportFile` / `importCsv`, or a drop through `setupDragDrop`, both into `uploadCsv` →
+- Import: `CsvImportFile` / `importCsv`, or a drop of exactly one `.csv` file, both into `uploadCsv` →
   `POST /import/preview` → `importPreviewed` → `viewImport` → `ImportConfirm` → `POST /import/csv`. `rememberedTypes`
   under `scrapsheets-imports` keeps types by header. `parseCsv` in `Main.elm` is the clipboard, not import.
 

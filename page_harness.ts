@@ -150,8 +150,8 @@ export const boot = async (url: string, { tutorial = -1 } = {}) => {
   app.ports.shareAction.subscribe((ask: Record<string, unknown>) => asks.push(ask));
 
   app.ports.librarySynced.send(shelf);
-  // src/index.html:850 does this: an id that resolves to nothing falls back to
-  // the library rather than leaving the page on "loading" forever.
+  // src/index.html's selectDoc does this: an id that resolves to nothing falls
+  // back to the library rather than leaving the page on "loading" forever.
   app.ports.changeId.subscribe((id: string) =>
     app.ports.docSelected.send({
       id,

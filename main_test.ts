@@ -8,14 +8,12 @@ import { parquetReadObjects } from "hyparquet";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import {
   ACCOUNT_FRAME_BURST,
-  ACCOUNT_FRAME_RATE,
   app,
   arrayify,
   automerge,
   BODY_CAP,
   createToken,
   FRAME_BURST,
-  FRAME_RATE,
   hookBuckets,
   hookSecret,
   hookSign,
@@ -226,6 +224,22 @@ Deno.test(async function allTests(t) {
   });
 
   await t.step("Automerge sync over the real websocket route (CBOR join/peer protocol)", async () => {
+    // The roles looked up for a flood's own ids, which are the only UUIDs: a peer that joins also has its role on each
+    // open document looked up, and no frame of its own asked for that.
+    const floodLookups = () =>
+      [...syncAccessCache.keys()].filter((key) => /\/[0-9a-f]{8}(-[0-9a-f]{4}){3}-/.test(key)).length;
+    // Holds the clock that the frame buckets refill by. FLOOD is twice a burst, so a server that took more than five
+    // seconds to read it would earn the rest back, and no bucket would run dry.
+    const heldClock = async (flood: () => Promise<void>) => {
+      const { now } = Date;
+      const at = now();
+      Date.now = () => at;
+      try {
+        await flood();
+      } finally {
+        Date.now = now;
+      }
+    };
     const { jwt } = await usr("erin@example.com");
     const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, app.fetch);
     const wsUrl = (auth?: string) =>
@@ -492,32 +506,28 @@ Deno.test(async function allTests(t) {
       // number of lookups and a real client reconnects with fresh state.
       let shut = false;
       ws.onclose = () => shut = true;
-      const cached = syncAccessCache.size;
-      const started = performance.now();
-      for (let i = 0; i < FLOOD; i++) {
-        ws.send(AM.cbor.encode({
-          type: "request",
-          senderId: "raw-id-flooder",
-          targetId: automerge.peerId,
-          documentId: crypto.randomUUID(),
-          data: new Uint8Array(),
-        }));
-      }
-      // The server reads the flood one frame at a time, a role lookup each until
-      // the bucket runs dry, so under load the close lands seconds later.
-      for (let i = 0; i < 2000 && !shut; i++) await new Promise((r) => setTimeout(r, 5));
-      assert(shut, "Expected the server to close a flooding socket within 10s; it stayed open.");
+      const cached = floodLookups();
+      await heldClock(async () => {
+        for (let i = 0; i < FLOOD; i++) {
+          ws.send(AM.cbor.encode({
+            type: "request",
+            senderId: "raw-id-flooder",
+            targetId: automerge.peerId,
+            documentId: crypto.randomUUID(),
+            data: new Uint8Array(),
+          }));
+        }
+        // The server reads the flood one frame at a time, a role lookup each until
+        // the bucket runs dry, so under load the close lands seconds later.
+        for (let i = 0; i < 6000 && !shut; i++) await new Promise((r) => setTimeout(r, 5));
+      });
+      assert(shut, "Expected the server to close a flooding socket within 30s; it stayed open.");
       assert(
         replies.some((f) => f.type === "error" && String(f.message).includes("this connection was closed")),
         "the flooder is told why before the close",
       );
-      const lookups = syncAccessCache.size - cached;
-      // The bucket refills while the flood runs; without it every one of the frames is a lookup.
-      const seconds = Math.ceil((performance.now() - started) / 1000);
-      assert(
-        lookups > 0 && lookups <= FRAME_BURST + FRAME_RATE * seconds,
-        `${lookups} lookups in ${seconds}s for ${FLOOD} frames`,
-      );
+      const lookups = floodLookups() - cached;
+      assert(lookups > 0 && lookups <= FRAME_BURST, `${lookups} lookups for ${FLOOD} frames`);
     }
 
     // Connections of one account share a bucket, so N sockets do not multiply
@@ -545,29 +555,28 @@ Deno.test(async function allTests(t) {
           await new Promise((r) => setTimeout(r, 5));
         return state;
       }));
-      const cached = syncAccessCache.size;
-      const flooded = performance.now();
-      for (let i = 0; i < FLOOD; i++) {
-        for (const s of sockets) {
-          if (s.shut) continue;
-          s.ws.send(AM.cbor.encode({
-            type: "request",
-            senderId: s.senderId,
-            targetId: automerge.peerId,
-            documentId: crypto.randomUUID(),
-            data: new Uint8Array(),
-          }));
+      const cached = floodLookups();
+      await heldClock(async () => {
+        for (let i = 0; i < FLOOD; i++) {
+          for (const s of sockets) {
+            if (s.shut) continue;
+            s.ws.send(AM.cbor.encode({
+              type: "request",
+              senderId: s.senderId,
+              targetId: automerge.peerId,
+              documentId: crypto.randomUUID(),
+              data: new Uint8Array(),
+            }));
+          }
         }
-      }
-      for (let i = 0; i < 2000 && !sockets.every((s) => s.shut); i++) await new Promise((r) => setTimeout(r, 5));
-      assert(sockets.every((s) => s.shut), "Expected every connection of a flooding account to close within 10s.");
-      const accountLookups = syncAccessCache.size - cached;
-      // The bucket refills while the flood runs, and a loaded machine stretches the flood past a second. Three
-      // unshared buckets would allow 3 * (FRAME_BURST + FRAME_RATE * s), always above this.
-      const seconds = Math.ceil((performance.now() - flooded) / 1000);
+        for (let i = 0; i < 6000 && !sockets.every((s) => s.shut); i++) await new Promise((r) => setTimeout(r, 5));
+      });
+      assert(sockets.every((s) => s.shut), "Expected every connection of a flooding account to close within 30s.");
+      const accountLookups = floodLookups() - cached;
+      // Three unshared buckets would allow 3 * FRAME_BURST.
       assert(
-        accountLookups > 0 && accountLookups <= ACCOUNT_FRAME_BURST + ACCOUNT_FRAME_RATE * seconds,
-        `${accountLookups} lookups in ${seconds}s for three connections of one account`,
+        accountLookups > 0 && accountLookups <= ACCOUNT_FRAME_BURST,
+        `${accountLookups} lookups for three connections of one account`,
       );
       assert(
         sockets.some((s) => s.replies.some((f) => f.type === "error" && String(f.message).includes("across"))),
@@ -608,17 +617,19 @@ Deno.test(async function allTests(t) {
       }));
       for (let i = 0; i < 400 && !joined; i++) await new Promise((r) => setTimeout(r, 5));
       assert(joined, "Expected the cache flooder to join within 2s.");
-      for (let i = 0; i < FLOOD; i++) {
-        ws.send(AM.cbor.encode({
-          type: "request",
-          senderId: "cache-flooder",
-          targetId: automerge.peerId,
-          documentId: crypto.randomUUID(),
-          data: new Uint8Array(),
-        }));
-      }
-      for (let i = 0; i < 2000 && !shut; i++) await new Promise((r) => setTimeout(r, 5));
-      assert(shut, "Expected the cache flooder to close within 10s; it stayed open.");
+      await heldClock(async () => {
+        for (let i = 0; i < FLOOD; i++) {
+          ws.send(AM.cbor.encode({
+            type: "request",
+            senderId: "cache-flooder",
+            targetId: automerge.peerId,
+            documentId: crypto.randomUUID(),
+            data: new Uint8Array(),
+          }));
+        }
+        for (let i = 0; i < 6000 && !shut; i++) await new Promise((r) => setTimeout(r, 5));
+      });
+      assert(shut, "Expected the cache flooder to close within 30s; it stayed open.");
       assertEquals(syncAccessCache.size, 10_000, "a flood fills the cache to its bound and no further");
       const k = fakes.filter((key) => !syncAccessCache.has(key)).length;
       assert(k > 0 && k < 2000, `the flood evicted ${k} fakes, expected between 1 and the 2,000 ahead of the peer`);

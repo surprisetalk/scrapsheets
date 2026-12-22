@@ -11,7 +11,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { Presence } from "@automerge/automerge-repo";
 import { API_BASE } from "./src/page.mjs";
 import { boot, dir, until } from "./page_harness.ts";
-import { glue } from "./glue_harness.ts";
+import { glue, holdTimers } from "./glue_harness.ts";
 
 // CSV import, whichever way the file arrives. Both go to the server: it is the
 // one that registers the sheet, syncs it and infers the column types. A dropped
@@ -131,7 +131,15 @@ Deno.test({
   sanitizeResources: false,
   fn: async () => {
     const page = await glue("http://localhost/", imported);
-    await page.dropFile("prices.csv", 'item,cost\n"widget, large",4.50\n');
+    // One preview and one pending file, so two at once would lose the first.
+    await page.dropFile("a.csv", "x\n1\n", { beside: ["b.csv"] });
+    assert(page.text().includes("Expected one .csv file, received a.csv, b.csv"), page.text().slice(-300));
+    await page.dropFile("data.tsv", "x\n1\n", { type: "" });
+    assert(page.text().includes("Expected one .csv file, received data.tsv"), page.text().slice(-300));
+    assertEquals(page.asked.filter((r) => r.url.includes("/import/")), [], "and neither is sent");
+
+    // A system that knows no type for .CSV gives the file an empty one.
+    await page.dropFile("PRICES.CSV", 'item,cost\n"widget, large",4.50\n', { type: "" });
 
     const post = page.asked.find((r) => r.url.endsWith("/import/preview"));
     assert(
@@ -184,6 +192,90 @@ Deno.test({
     assert(page.text().includes("log in to import"), `expected the reason, got: ${page.text().slice(-300)}`);
     assertEquals(page.asked.filter((r) => r.url.includes("/import/")), [], "and nothing was asked of the server");
     page.close();
+  },
+});
+
+// The page before anybody is logged in: what the account form says back, what
+// happens when the server never answers, and what a debug log may hold.
+Deno.test({
+  name: "the account form says what the server said, a silent server is an error, and no log line holds a credential",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const timers = holdTimers();
+    const lines: string[] = [];
+    const real = { ...console };
+    for (const level of ["log", "info", "debug", "warn", "error"] as const)
+      console[level] = (...args: unknown[]) => void lines.push(args.map(String).join(" "));
+    const asked: string[] = [];
+    globalThis.prompt = (message?: string) => (asked.push(String(message)), "open sesame");
+    const token = `e30.${btoa(JSON.stringify({ lock: true }))}.signature`;
+    try {
+      let answer: () => unknown = () => null;
+      const page = await glue(`http://localhost/table:countries?share=${token}`, {
+        verbose: true,
+        respond: (url, init) =>
+          /\/(login|signup)\b/.test(url)
+            ? answer() ??
+              new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)))
+            : { data: [] },
+      });
+      assertEquals(asked.length, 1, "a locked link asks for its password");
+
+      const says = async (email: string, password: string, said: string) => {
+        await page.type_(page.all('#account input[name="email"]')[0], email);
+        await page.type_(page.all('#account input[name="password"]')[0], password);
+        await page.fire(page.all("#account")[0], "submit");
+        if (!answer()) {
+          assertEquals(page.all("#account button")[0].textContent, "...", "the form waits");
+          timers.fire(120_000);
+        }
+        await until(page.settle, `the page to say ${said}`, () => page.text().includes(said));
+        assert(page.all("#account button")[0].textContent !== "...", "and the form is usable again");
+      };
+      const refuse = (status: number, body: string) => () => new Response(body, { status });
+
+      answer = refuse(401, "null");
+      await says("a@example.com", "wrong", "Invalid email or password.");
+      assert(!page.text().includes("(401)"), "a refused login says no more than that");
+      answer = refuse(503, "The database is restarting.");
+      await says("a@example.com", "right", "The database is restarting.");
+      assert(!page.text().includes("Invalid email"), "a server that is down is not a wrong password");
+      answer = refuse(429, "Too many requests from here.");
+      await says("a@example.com", "right", "Too many requests from here.");
+      answer = refuse(502, "Resend refused the email.");
+      await says("a@example.com", "", "Resend refused the email.");
+      answer = () => null;
+      await says("a@example.com", "right", "Expected an answer from https://sheets-api.scrap.land/login within 120 s");
+      await says("b@example.com", "", "Expected an answer from https://sheets-api.scrap.land/signup within 120 s");
+
+      // A copy the browser refuses is said, and one it takes logs no text of it.
+      const cell = page.all("td").find((td) => td.textContent === "Norway")!;
+      for (const type of ["mouseenter", "mousedown", "mouseup"]) await page.fire(cell, type);
+      const copyWith = async (writeText: (text: string) => Promise<void>) => {
+        Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+        await page.fire(page.all("body")[0], "copy");
+      };
+      const copied: string[] = [];
+      await copyWith((text) => Promise.resolve(void copied.push(text)));
+      assertEquals(copied, ["Norway"], "the selected cell is what is copied");
+      await copyWith(() => Promise.reject(new Error("Document is not focused.")));
+      await until(page.settle, "the refused copy", () => page.text().includes("Nothing was copied"));
+      assert(page.text().includes("Document is not focused."), "with the browser's own reason");
+
+      assert(lines.some((line) => line.includes("changeId")), "the debug lines are on");
+      assertEquals(
+        lines.filter((line) =>
+          [token, encodeURIComponent(token), "sesame", "Norway"].some((held) => line.includes(held))
+        ),
+        [],
+        "no line holds the link's token, its password, or what was copied",
+      );
+      page.close();
+    } finally {
+      Object.assign(console, real);
+      timers.release();
+    }
   },
 });
 
@@ -1295,6 +1387,16 @@ Deno.test({
       ["@table:cities.city", "@table:cities.founded"],
       "the dot completes the columns the sheet actually has",
     );
+
+    // The page has redrawn many times by now, and the editor is still heard once.
+    const heard: string[] = [];
+    const port = page.app.ports.queryEditorState;
+    const send = port.send;
+    port.send = (state) => (heard.push((state as { textBeforeCursor: string }).textBeforeCursor), send(state));
+    const { KeyboardEvent } = globalThis as unknown as { KeyboardEvent: new (type: string, init: unknown) => unknown };
+    editor.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    port.send = send;
+    assertEquals(heard, ["__NAV_DOWN__"], "one arrow moves the highlight one row");
 
     await typed("select * from @table:cities.fou");
     assertEquals(
