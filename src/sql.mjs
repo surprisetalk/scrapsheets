@@ -1989,12 +1989,11 @@ const rewriteWindows = (code) => {
     }
     // A window wrapped in an expression cannot be lifted: the item's other
     // operands are consumed by the same expression, and computing it after the
-    // engine has returned would need them as columns nobody asked for. Only
-    // row_number() survives being left to AlaSQL, so name the rest.
+    // engine has returned would need them as columns nobody asked for.
     const stray = blankStrings(code.slice(a, b)).match(
       /([A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*\)\s*over\s*\(/i,
     );
-    if (stray && stray[1].toLowerCase() !== "row_number") {
+    if (stray) {
       throw new Error(explain(`A window function has to be a select item on its own.`, {
         Expected: `${stray[1]}(...) over (...) as some_name`,
         Received: code.slice(a, b).trim(),
@@ -3434,14 +3433,18 @@ const confine = (alasql) => {
   // One set for each list of literals. Without its cache AlaSQL builds the set again for every row, and a null in the
   // list voids the whole test. A parse, its compile and its run are one synchronous step, so no other query's sets land here.
   const literal = (part) =>
-    part instanceof yy.StringValue || part instanceof yy.NumValue || part instanceof yy.NullValue ||
+    part instanceof yy.StringValue || part instanceof yy.NumValue || part instanceof yy.LogicValue ||
+    part instanceof yy.NullValue ||
     (part instanceof yy.UniOp && part.op === "-" && part.right instanceof yy.NumValue);
   alasql.utils.within = (value, set, want) =>
     value === null || value === undefined || Number.isNaN(value)
       ? undefined
       : set.has(alasql.utils.getValueOf(value)) === want;
   yy.Op.prototype.toJS = function (...at) {
-    if ((this.op === "IN" || this.op === "NOT IN") && Array.isArray(this.right) && this.right.every(literal)) {
+    if (
+      (this.op === "IN" || this.op === "NOT IN") && Array.isArray(this.right) && this.right.length &&
+      this.right.every(literal)
+    ) {
       const set = new Set(this.right.map((part) => part instanceof yy.UniOp ? -part.right.value : part.value));
       return `alasql.utils.within(${this.left.toJS(...at)},alasql.sets[${alasql.sets.push(set) - 1}],${
         this.op === "IN"

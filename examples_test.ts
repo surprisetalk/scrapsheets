@@ -433,6 +433,16 @@ Deno.test("a query is one select of data, and no text in it reaches the engine a
         (engine(`select x from ? where x ${not} in (${list})`, rows) as { data: Row[] }).data.map(({ x }) => x);
       assertEquals([got(""), got("not")], [kept, [1, -1, "b"].filter((x) => !kept.includes(x))], `${name}: ${list}`);
     }
+    const flags = [[true, false, null].map((x) => ({ x }))];
+    const picked = (test: string) =>
+      (engine(`select x from ? where ${test}`, flags) as { data: Row[] }).data.map(({ x }) => x);
+    assertEquals([picked("x in (true, null)"), picked("x not in (true, null)")], [[true], [false]], name);
+    assertEquals([picked("x in ()"), picked("x not in ()")], [[], [true, false, null]], name);
+    assertThrows(
+      () => planQuery("select x, 0 + row_number() over (order by x) as r from ?", [], {}, {}),
+      Error,
+      "window",
+    );
     // An arrow reads what the data holds, and nothing the language put there.
     assertEquals(
       ask("select o->b->0->c as c, o->('b')->length as n, o->constructor as k, x->0 as f, o->none->way as w from ?")
