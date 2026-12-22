@@ -72,6 +72,34 @@ import {
   usr,
 } from "./main_harness.ts";
 
+const hmac = async (secret: string, message: string | Uint8Array<ArrayBuffer>) => {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const bytes = typeof message === "string" ? new TextEncoder().encode(message) : message;
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, bytes));
+};
+const hexOf = (buf: Uint8Array) => Array.from(buf).map((b) => b.toString(16).padStart(2, "0")).join("");
+
+const writeCells = async (jwt: string, sheet_id: string, cells: unknown[]) => {
+  const res = await app.request(`/mcp/${sheet_id}`, {
+    method: "POST",
+    headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "write_cells", arguments: { cells } },
+    }),
+  });
+  assert(res.ok, `mcp write_cells answered ${res.status}`);
+  return (await res.json()).result;
+};
+
 Deno.test(async function allTests(t) {
   const stack = await boot();
 
@@ -528,17 +556,7 @@ Deno.test(async function allTests(t) {
       });
       const tagged_id = `table:${tagged.documentId}`;
       await put(jwt, `/library/${tagged_id}`, {});
-      const tag = async (value: unknown) =>
-        (await (await app.request(`/mcp/${tagged_id}`, {
-          method: "POST",
-          headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "tools/call",
-            params: { name: "write_cells", arguments: { cells: [{ row: 0, col: "tags", value }] } },
-          }),
-        })).json()).result;
+      const tag = (value: unknown) => writeCells(jwt, tagged_id, [{ row: 0, col: "tags", value }]);
       assertEquals((await tag(["green", "blue"])).structuredContent, { written: 1, rows: 1 });
       assertEquals(JSON.stringify(tagged.doc().data[1]), `{"0":["green","blue"]}`);
       for (const bad of [["purple"], ["red", "red"], "red"]) {
@@ -560,17 +578,7 @@ Deno.test(async function allTests(t) {
       });
       const priced_id = `table:${priced.documentId}`;
       await put(jwt, `/library/${priced_id}`, {});
-      const fee = async (value: unknown) =>
-        (await (await app.request(`/mcp/${priced_id}`, {
-          method: "POST",
-          headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "tools/call",
-            params: { name: "write_cells", arguments: { cells: [{ row: 0, col: "fee", value }] } },
-          }),
-        })).json()).result;
+      const fee = (value: unknown) => writeCells(jwt, priced_id, [{ row: 0, col: "fee", value }]);
       assertEquals((await fee(12.5)).structuredContent, { written: 1, rows: 1 });
       assertEquals((await fee("12.5")).isError, true);
       assertEquals(JSON.stringify(priced.doc().data[1]), `{"0":12.5}`);
@@ -735,17 +743,7 @@ Deno.test(async function allTests(t) {
         for (const w of want) assert(res.text.includes(w), `${w}: ${res.text}`);
         assertEquals(snapshot(), before, "a refused append wrote nothing");
       };
-      const cell = async (cells: unknown[]) =>
-        (await (await app.request(`/mcp/${checked_id}`, {
-          method: "POST",
-          headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "tools/call",
-            params: { name: "write_cells", arguments: { cells } },
-          }),
-        })).json()).result;
+      const cell = (cells: unknown[]) => writeCells(jwt, checked_id, cells);
 
       assertEquals((await post(jwt, `/sheet/${checked_id}`, { rows: [row({})] })).data, { appended: 1, rows: 3 });
       await refuse([row({ sku: "" })], ["required", `"sku"`, "row 4"]);
@@ -812,17 +810,7 @@ Deno.test(async function allTests(t) {
           assert(res.text.includes(want), `${JSON.stringify(over)}: ${res.text}`);
         }
         assertEquals((await post(jwt, `/sheet/${seam_id}`, { rows: [mk({ fee: "7.5" })] })).data.appended, 1);
-        const call = async (cells: unknown[]) =>
-          (await (await app.request(`/mcp/${seam_id}`, {
-            method: "POST",
-            headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-            body: JSON.stringify({
-              jsonrpc: "2.0",
-              id: 1,
-              method: "tools/call",
-              params: { name: "write_cells", arguments: { cells } },
-            }),
-          })).json()).result;
+        const call = (cells: unknown[]) => writeCells(jwt, seam_id, cells);
         for (
           const [cells, want] of [
             [[{ row: 1, col: "fee", value: "5" }], "does not match"],
@@ -1138,7 +1126,6 @@ Deno.test(async function allTests(t) {
         headers: new Headers({
           "Content-Type": "application/json",
           Authorization: `Bearer ${buyerJwt}`,
-          ...Object.fromEntries(new Headers(init?.headers).entries()),
         }),
         ...init,
       });
@@ -1294,7 +1281,7 @@ Deno.test(async function allTests(t) {
     // A captured delivery, sent again unchanged. The skew window bounds a replay
     // to five minutes, which is not the same as never -- so the same signature
     // is refused rather than stored twice. 409 and not 401: the four checks
-    // above are about signing, and the status check reads a 401 on /net/ as a
+    // below are about signing, and the status check reads a 401 on /net/ as a
     // sender that cannot sign.
     {
       const again = await send(first);
@@ -1615,17 +1602,6 @@ Deno.test(async function allTests(t) {
       });
     const signed = (signature: string, body: string, query = "") =>
       send(id, { "scrapsheets-signature": signature }, body, query);
-    const hmac = async (secret: string, message: string) => {
-      const key = await crypto.subtle.importKey(
-        "raw",
-        new TextEncoder().encode(secret),
-        { name: "HMAC", hash: "SHA-256" },
-        false,
-        ["sign"],
-      );
-      return new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message)));
-    };
-    const hexOf = (buf: Uint8Array) => Array.from(buf).map((b) => b.toString(16).padStart(2, "0")).join("");
     // A v1 sender, written the way the old readme told it to: the timestamp, a
     // dot, and the body. Hand-rolled on purpose -- this is the one scheme where
     // an independent implementation is the point, because it is what every
@@ -1900,21 +1876,14 @@ Deno.test(async function allTests(t) {
     });
     const nested = new Uint8Array(writer.getBuffer());
 
-    const key = await crypto.subtle.importKey(
-      "raw",
-      new TextEncoder().encode(await hookSecret(id)),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign"],
-    );
+    const secret = await hookSecret(id);
     const send = async (body: Uint8Array<ArrayBuffer>) => {
       const stamp = Math.floor(Date.now() / 1000);
       const prefix = new TextEncoder().encode(`${stamp}\n${target}\n`);
       const message = new Uint8Array(prefix.length + body.length);
       message.set(prefix);
       message.set(body, prefix.length);
-      const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, message));
-      const sig = `t=${stamp},v2=${Array.from(mac).map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+      const sig = `t=${stamp},v2=${hexOf(await hmac(secret, message))}`;
       return await app.request(target, {
         method: "POST",
         headers: new Headers({ "Content-Type": "application/vnd.apache.parquet", "scrapsheets-signature": sig }),
@@ -2058,8 +2027,8 @@ Deno.test(async function allTests(t) {
     // minutes of a blocked event loop.
     //
     // What is asserted is that the publish finishes, not how fast: an
-    // unbounded scan over 48 KB of `eyJ` costs minutes, which the suite's own
-    // ten-second budget is the alarm for. A millisecond count read against a
+    // unbounded scan over 48 KB of `eyJ` costs minutes, which the suite's CPU
+    // gate in .githooks/pre-push is the alarm for. A millisecond count read against a
     // second millisecond count is a test that fails on a busy machine instead.
     const scanned = `table:${
       automerge.create<Sheet>({
@@ -2617,7 +2586,6 @@ Deno.test(async function allTests(t) {
     // One row per (status, path) per minute. Every 4xx used to cost an insert
     // and a trimNet behind it, so refusing a request was dearer than serving
     // it -- the wrong way round for the path whose whole job is shedding load.
-    const settle = errorLogged;
     const counted = async (path: string) => {
       const [{ n }] = await sql`
         select count(*) as n from net where sheet_id = 'net-hook:errors' and meta->>'path' = ${path}
@@ -2626,12 +2594,12 @@ Deno.test(async function allTests(t) {
     };
     const flood = `/no-such-route-${crypto.randomUUID()}`;
     for (let i = 0; i < 3; i++) await app.request(flood);
-    await settle();
+    await errorLogged();
     assertEquals(await counted(flood), 1, "three identical rejections are one row, not three");
 
     const elsewhere = `/no-such-route-${crypto.randomUUID()}`;
     await app.request(elsewhere);
-    await settle();
+    await errorLogged();
     assertEquals(await counted(elsewhere), 1, "suppression is per status and path, never global");
 
     // A burst that stops must not read as one failure. What a suppressed minute
@@ -2647,7 +2615,7 @@ Deno.test(async function allTests(t) {
     };
     const burst = `/no-such-route-${crypto.randomUUID()}`;
     for (let i = 0; i < 6; i++) await app.request(burst);
-    await settle();
+    await errorLogged();
     assertEquals(await counted(burst), 1, "six rejections inside one minute are one row");
     assertEquals(await occurrences(burst), 1, "and the other five are still only in memory");
     await flushFolds(Date.now() + LOG_EVERY_MS + 1);
@@ -2665,7 +2633,7 @@ Deno.test(async function allTests(t) {
     const ginas = `/no-such-route-${crypto.randomUUID()}`;
     await app.request(franks, { headers: new Headers({ Authorization: `Bearer ${frank.jwt}` }) });
     await app.request(ginas, { headers: new Headers({ Authorization: `Bearer ${gina.jwt}` }) });
-    await settle();
+    await errorLogged();
     const paths = async (token: string) => {
       const [, ...rows] = await get<Table>(token, "/sheet/net-hook:errors");
       return rows.map((r) => JSON.parse(String(r.meta)).path);
@@ -2704,20 +2672,20 @@ Deno.test(async function allTests(t) {
     await sql`delete from sheet where sheet_id = 'net-hook:errors'`;
     const broken = `/no-such-route-${crypto.randomUUID()}`;
     await app.request(broken);
-    await settle();
+    await errorLogged();
     assert((await status())[reaching]["0"] < 1, "a log that cannot be written must say so");
 
     // The same failure again, now that the first one's rejection has landed.
     // It is suppressed, so no write is attempted -- and a suppression that
     // reported itself as a write would clear the counter here.
     await app.request(broken);
-    await settle();
+    await errorLogged();
     assert((await status())[reaching]["0"] < 1, "a suppressed write must not clear the counter");
 
     await seed();
     const healed = `/no-such-route-${crypto.randomUUID()}`;
     await app.request(healed);
-    await settle();
+    await errorLogged();
     assertEquals((await status())[reaching]["0"], 1, "one real write clears it again");
   });
 
@@ -2980,7 +2948,6 @@ Deno.test(async function allTests(t) {
     // A viewer watches the same socket and must not be able to write its
     // health, and a stranger holding the doc_id must not be able to write
     // failures into somebody else's freshness.
-    await usr("sam@example.com");
     const { jwt: viewerJwt } = await usr("sonia@example.com");
     await post(jwt, `/library/${sheet_id}/share`, { email: "sonia@example.com", role: "viewer" });
     const { jwt: strangerJwt } = await usr("sven@example.com");
@@ -3378,8 +3345,8 @@ Deno.test(async function allTests(t) {
       assertEquals(res.status, 400, `?${query} must refuse: ${said}`);
       assert(said.includes(needle), `?${query} must say ${needle}: ${said}`);
     }
-    // Five before the filters, four filtered reads, and the three refusals that
-    // had to connect (an unknown column, a cast, an op its type lacks).
+    // Two previews before the filters, four filtered reads, and the six refusals that had to connect (an unknown
+    // column, a cast, an op its type lacks, two unknown tables, a dotted name).
     assertEquals(
       (await runs()).map((run: { status: number }) => run.status),
       Array(12).fill(200),
@@ -3642,7 +3609,7 @@ Deno.test(async function allTests(t) {
 
     // Anyone signed in may report a listing, once, with a reason. The reports
     // are a sheet: the reporter reads their own, the operator reads them all.
-    const { jwt: buyer, usr_id: buyerId } = await usr("reporter@example.com");
+    const { jwt: buyer } = await usr("reporter@example.com");
     const report = (body: unknown, who = buyer) =>
       app.request(`/shop/${sell_id}/report`, {
         method: "POST",
@@ -3704,7 +3671,6 @@ Deno.test(async function allTests(t) {
     assert((await status())[waiting]["0"] < 1, "a report on a pulled listing is still open");
     assertEquals((await review("keep")).status, 200, "and the operator closes it");
     assertEquals((await status())[waiting]["0"], 1);
-    void buyerId;
   });
 
   // Every read and write of a sheet is a row in one log, and the log is a
@@ -3751,17 +3717,7 @@ Deno.test(async function allTests(t) {
     assertEquals(await trail(stranger), [], "and a stranger sees nothing about a sheet they never reached");
 
     // An agent's write and a key's read are rows in the same log, marked so.
-    const rpc = await app.request(`/mcp/${sheet_id}`, {
-      method: "POST",
-      headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${editor}` }),
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: { name: "write_cells", arguments: { cells: [{ row: 0, col: "a", value: "agent" }] } },
-      }),
-    });
-    assert(rpc.ok, `mcp answered ${rpc.status}`);
+    await writeCells(editor, sheet_id, [{ row: 0, col: "a", value: "agent" }]);
     // A tool may name another sheet than the url's, and the row lands on the sheet it touched.
     const other = automerge.create<Sheet>({
       type: "table",
@@ -4311,7 +4267,7 @@ Deno.test(async function allTests(t) {
     assertEquals(made.status, 201, madeText);
     const { sheet_id } = JSON.parse(madeText);
     const [cols, first] = await get<Table>(jwt, `/sheet/${sheet_id}`);
-    assertEquals((cols as Record<string, { type: string }>)["0"]?.type ?? Object.values(cols)[0], "text");
+    assertEquals((cols as Record<string, { type: string }>)["0"]?.type, "text");
     assertEquals(first.n, "1", "the value is kept as the text the file had");
 
     // A settled type the values do not fit is refused on the line that does
@@ -5494,23 +5450,32 @@ Deno.test(async function allTests(t) {
     assertEquals(await runs(hookAlert_id), 2, "a stored delivery runs the alert that reads it");
   });
 
+  await t.step("A sheet whose column check holds a number past 2^53 can be claimed", async () => {
+    const { jwt } = await usr("huge-check@example.com");
+    const hand = automerge.create<Sheet>({
+      type: "table",
+      data: [arrayify([{ name: "n", type: "num", key: "0", check: { max: 1e18 } }]), { 0: 1 }],
+    });
+    const res = await app.request(`/library/table:${hand.documentId}`, {
+      method: "PUT",
+      headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
+      body: "{}",
+    });
+    assertEquals(res.status, 201, await res.text());
+    const [{ row_0 }] = await sql`select row_0 from sheet where doc_id = ${hand.documentId}`;
+    assertEquals(row_0["0"].check, { max: 1e18 }, "the stored row keeps the number a number");
+  });
+
   await t.step("run now: a runaway interval must not break freshness for the whole account", async () => {
-    // Nothing bounds `interval` from above, and freshness turns the due map's
-    // number straight into `new Date(due).toISOString()`. An interval whose
-    // milliseconds overflow past Number.MAX_VALUE lands Infinity in the due
-    // map, and Date#toISOString throws RangeError on that -- which would take
-    // every other sheet's freshness row down with it, not just this one's.
+    // nextDue() clamps interval to INTERVAL_MAX_S. Without the clamp, freshness's toISOString() throws RangeError
+    // and every sheet's row is lost with this one.
     const { jwt, usr_id } = await usr("runaway@example.com");
     const alert = automerge.create<{ data: [{ code: string; to: string; interval: number }] }>({
       data: [{ code: `select 1 as n`, to: "", interval: 3600 }],
     });
     const alert_id = `alert:${alert.documentId}`;
-    // Claimed with an ordinary interval -- row_0 is a snapshot taken at claim
-    // time, so this is where a number automerge cannot round-trip as a JS
-    // number (it comes back a BigInt) would break the claim itself, and that
-    // is a different bug in a route this lane does not own. The huge value is
-    // written after the claim, straight into the live document.
     await put(jwt, `/library/${alert_id}`, { name: "runaway interval" });
+    // Written after the claim, straight into the live document.
     alert.change((d: { data: [{ interval: number }] }) => {
       d.data[0].interval = 1e307;
     });

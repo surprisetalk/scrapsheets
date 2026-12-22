@@ -1646,13 +1646,13 @@ const NOTICE_MS = 1000; // one error frame per connection per second, for either
 // (about 3 each, measured in main_test.ts); a burst of 500 covers a library of
 // over a hundred sheets opened at once. Past it the socket closes: a dropped
 // sync frame would wedge the stateful protocol, and a reconnect starts fresh.
-export const FRAME_RATE = 100; // frames per second, per connection
+const FRAME_RATE = 100; // frames per second, per connection
 export const FRAME_BURST = 5 * FRAME_RATE;
 // One account opens several tabs, and every tab is a connection with its own
 // bucket above; N connections would cost N times the lookups. Twice the
 // per-connection numbers leaves two busy tabs room and stops the third from
 // multiplying the cost.
-export const ACCOUNT_FRAME_RATE = 2 * FRAME_RATE;
+const ACCOUNT_FRAME_RATE = 2 * FRAME_RATE;
 export const ACCOUNT_FRAME_BURST = 2 * FRAME_BURST;
 // Keyed by usr_id and swept with the rate-limit buckets. A signed-out socket has
 // only its own bucket: many readers share one office or school address, and one
@@ -7921,7 +7921,10 @@ app.put("/library/:id", async (c) => {
   grantSync(usr_id, doc_id);
   const row_0 = await automerge
     .find<{ data: Table }>(doc_id as AnyDocumentId)
-    .then((hand) => hand.doc()?.data?.[0] ?? {})
+    // Automerge reads a whole number past 2^53 back as a BigInt, which the jsonb insert cannot serialize.
+    .then((hand) =>
+      JSON.parse(JSON.stringify(hand.doc()?.data?.[0] ?? {}, (_, v) => typeof v === "bigint" ? Number(v) : v))
+    )
     .catch(() => {
       bad(404, `The document behind that sheet never arrived.`, {
         Expected: `automerge document ${doc_id} to be reachable`,

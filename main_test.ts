@@ -41,6 +41,45 @@ import { DATASETS } from "./src/examples.mjs";
 import ala from "alasql";
 import { boot, deliver, FLOOD, get, pollAlert, pollFeed, post, put, reject, request, usr } from "./main_harness.ts";
 
+const ask = async (jwt: string, code: string) => {
+  const res = await app.request("/query", {
+    method: "POST",
+    headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
+    body: JSON.stringify({ lang: "sql", code, args: [] }),
+  });
+  return { status: res.status, text: await res.text() };
+};
+
+const netFeed = async (jwt: string, data: NetHttp) => {
+  const hand = automerge.create<Sheet>({ type: "net-http", data: [data] });
+  const id = `net-http:${hand.documentId}`;
+  await put(jwt, `/library/${id}`, {});
+  return id;
+};
+
+const gzip = async (body: string | Uint8Array<ArrayBuffer>) =>
+  new Uint8Array(
+    await new Response(new Blob([body]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer(),
+  );
+
+// A sync peer that speaks the wire format itself, joined. The 30 s bound only stops a hang.
+const rawPeer = async (url: string, senderId: string) => {
+  const ws = new WebSocket(url);
+  ws.binaryType = "arraybuffer";
+  const peer = { ws, senderId, replies: [] as Record<string, unknown>[], shut: false };
+  ws.onmessage = (e) =>
+    peer.replies.push(AM.cbor.decode(new Uint8Array(e.data as ArrayBuffer)) as Record<string, unknown>);
+  ws.onclose = () => peer.shut = true;
+  await new Promise<void>((resolve) => {
+    ws.onopen = () => resolve();
+  });
+  ws.send(AM.cbor.encode({ type: "join", senderId, peerMetadata: {}, supportedProtocolVersions: ["1"] }));
+  const joined = () => peer.replies.some((f) => f.type === "peer");
+  for (let i = 0; i < 6000 && !joined(); i++) await new Promise((r) => setTimeout(r, 5));
+  assert(joined(), `Expected ${senderId} to join within 30s.`);
+  return peer;
+};
+
 Deno.test(async function allTests(t) {
   const stack = await boot();
 
@@ -445,24 +484,7 @@ Deno.test(async function allTests(t) {
       assert(sent < FRAME_BURST / 5, `a real client sent ${sent} frames to open ten documents`);
       adapter.disconnect();
 
-      const ws = new WebSocket(wsUrl(jwt));
-      ws.binaryType = "arraybuffer";
-      const replies: Record<string, unknown>[] = [];
-      ws.onmessage = (e) =>
-        replies.push(AM.cbor.decode(new Uint8Array(e.data as ArrayBuffer)) as Record<string, unknown>);
-      await new Promise<void>((resolve) => {
-        ws.onopen = () => resolve();
-      });
-      ws.send(
-        AM.cbor.encode({
-          type: "join",
-          senderId: "raw-id-flooder",
-          peerMetadata: {},
-          supportedProtocolVersions: ["1"],
-        }),
-      );
-      for (let i = 0; i < 400 && !replies.some((f) => f.type === "peer"); i++)
-        await new Promise((r) => setTimeout(r, 5));
+      const { ws, replies } = await rawPeer(wsUrl(jwt), "raw-id-flooder");
       // A document id is a cache key held 30 s: a 100 kB id must not be kept.
       ws.send(AM.cbor.encode({
         type: "request",
@@ -534,27 +556,7 @@ Deno.test(async function allTests(t) {
     // the lookups; and a full cache evicts its oldest roles, never everyone's.
     {
       const { jwt: flooderJwt } = await usr("account-flooder@example.com");
-      const sockets = await Promise.all([0, 1, 2].map(async (n) => {
-        const ws = new WebSocket(wsUrl(flooderJwt));
-        ws.binaryType = "arraybuffer";
-        const replies: Record<string, unknown>[] = [];
-        ws.onmessage = (e) =>
-          replies.push(AM.cbor.decode(new Uint8Array(e.data as ArrayBuffer)) as Record<string, unknown>);
-        const state = { ws, replies, shut: false, senderId: `account-flooder-${n}` };
-        ws.onclose = () => state.shut = true;
-        await new Promise<void>((resolve) => {
-          ws.onopen = () => resolve();
-        });
-        ws.send(AM.cbor.encode({
-          type: "join",
-          senderId: state.senderId,
-          peerMetadata: {},
-          supportedProtocolVersions: ["1"],
-        }));
-        for (let i = 0; i < 400 && !replies.some((f) => f.type === "peer"); i++)
-          await new Promise((r) => setTimeout(r, 5));
-        return state;
-      }));
+      const sockets = await Promise.all([0, 1, 2].map((n) => rawPeer(wsUrl(flooderJwt), `account-flooder-${n}`)));
       const cached = floodLookups();
       await heldClock(async () => {
         for (let i = 0; i < FLOOD; i++) {
@@ -598,38 +600,20 @@ Deno.test(async function allTests(t) {
       syncAccessCache.set(peerKey, { role: "editor", expires: Date.now() + 30_000 });
       while (syncAccessCache.size < 10_000) fake();
       const { jwt: otherJwt } = await usr("account-flooder-two@example.com");
-      const ws = new WebSocket(wsUrl(otherJwt));
-      ws.binaryType = "arraybuffer";
-      let shut = false;
-      let joined = false;
-      ws.onclose = () => shut = true;
-      ws.onmessage = (e) => {
-        if ((AM.cbor.decode(new Uint8Array(e.data as ArrayBuffer)) as { type: string }).type === "peer") joined = true;
-      };
-      await new Promise<void>((resolve) => {
-        ws.onopen = () => resolve();
-      });
-      ws.send(AM.cbor.encode({
-        type: "join",
-        senderId: "cache-flooder",
-        peerMetadata: {},
-        supportedProtocolVersions: ["1"],
-      }));
-      for (let i = 0; i < 400 && !joined; i++) await new Promise((r) => setTimeout(r, 5));
-      assert(joined, "Expected the cache flooder to join within 2s.");
+      const flooder = await rawPeer(wsUrl(otherJwt), "cache-flooder");
       await heldClock(async () => {
         for (let i = 0; i < FLOOD; i++) {
-          ws.send(AM.cbor.encode({
+          flooder.ws.send(AM.cbor.encode({
             type: "request",
-            senderId: "cache-flooder",
+            senderId: flooder.senderId,
             targetId: automerge.peerId,
             documentId: crypto.randomUUID(),
             data: new Uint8Array(),
           }));
         }
-        for (let i = 0; i < 6000 && !shut; i++) await new Promise((r) => setTimeout(r, 5));
+        for (let i = 0; i < 6000 && !flooder.shut; i++) await new Promise((r) => setTimeout(r, 5));
       });
-      assert(shut, "Expected the cache flooder to close within 30s; it stayed open.");
+      assert(flooder.shut, "Expected the cache flooder to close within 30s; it stayed open.");
       assertEquals(syncAccessCache.size, 10_000, "a flood fills the cache to its bound and no further");
       const k = fakes.filter((key) => !syncAccessCache.has(key)).length;
       assert(k > 0 && k < 2000, `the flood evicted ${k} fakes, expected between 1 and the 2,000 ahead of the peer`);
@@ -713,7 +697,6 @@ Deno.test(async function allTests(t) {
       await post(jwt, `/library/${sheet_id}/share`, { email: "viewer@example.com", role: "viewer" });
       await post(jwt, `/library/${sheet_id}/share`, { email: "editor@example.com", role: "editor" });
 
-      // get() unwraps the envelope's .data for us.
       const share: { members: { email: string; role: string }[]; public: boolean } = await get(
         jwt,
         `/library/${sheet_id}/share`,
@@ -860,29 +843,7 @@ Deno.test(async function allTests(t) {
       // Signed-out readers share an address in an office or a classroom, so each
       // socket spends only its own bucket: three sockets that together pass one
       // account's burst, each under its own, all stay open.
-      const readers = await Promise.all([0, 1, 2].map(async (n) => {
-        const ws = new WebSocket(wsUrl(undefined));
-        ws.binaryType = "arraybuffer";
-        const replies: Record<string, unknown>[] = [];
-        ws.onmessage = (e) =>
-          replies.push(AM.cbor.decode(new Uint8Array(e.data as ArrayBuffer)) as Record<string, unknown>);
-        const reader = { ws, replies, shut: false, senderId: `public-reader-${n}` };
-        ws.onclose = () => reader.shut = true;
-        await new Promise<void>((resolve) => {
-          ws.onopen = () => resolve();
-        });
-        ws.send(
-          AM.cbor.encode({
-            type: "join",
-            senderId: reader.senderId,
-            peerMetadata: {},
-            supportedProtocolVersions: ["1"],
-          }),
-        );
-        for (let i = 0; i < 400 && !replies.some((f) => f.type === "peer"); i++)
-          await new Promise((r) => setTimeout(r, 5));
-        return reader;
-      }));
+      const readers = await Promise.all([0, 1, 2].map((n) => rawPeer(wsUrl(undefined), `public-reader-${n}`)));
       const each = Math.ceil(ACCOUNT_FRAME_BURST / readers.length) + 50;
       assert(each < FRAME_BURST, `each reader sends ${each}, under its own burst of ${FRAME_BURST}`);
       for (const reader of readers) {
@@ -1053,13 +1014,9 @@ Deno.test(async function allTests(t) {
       // Refused before the engine, naming the product, and the server is
       // still here to answer the next one.
       const five = ["a", "b", "c", "d", "e"].map((alias) => `@${sheet_id} ${alias}`).join(", ");
-      const walked = await app.request(`/query`, {
-        method: "POST",
-        headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-        body: JSON.stringify({ lang: "sql", code: `select count(*) as n from ${five}`, args: [] }),
-      });
+      const walked = await ask(jwt, `select count(*) as n from ${five}`);
       assertEquals(walked.status, 400);
-      const said = await walked.text();
+      const said = walked.text;
       const n = countries.doc.data.length - 1;
       assert(said.includes(`${n ** 5} pairs`), said);
       assert(said.includes(`@${sheet_id} (${n})`), said);
@@ -1835,18 +1792,12 @@ Deno.test(async function allTests(t) {
       const [, listing] = await get<Table>(bobJwt, `/shop`, { name: "Paid table" });
       assert(listing?.sell_id, "expected Paid table in the shop");
 
-      const raw = async (path: string, init?: RequestInit) =>
-        await app.request(path, {
-          headers: new Headers({
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bobJwt}`,
-            ...Object.fromEntries(new Headers(init?.headers).entries()),
-          }),
-          ...init,
-        });
-
       {
-        const res = await raw(`/buy/${listing.sell_id}`, { method: "POST", body: "{}" });
+        const res = await app.request(`/buy/${listing.sell_id}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobJwt}` },
+          body: "{}",
+        });
         assertEquals(res.status, 500);
         assert(
           (await res.text()).includes("STRIPE_SECRET_KEY"),
@@ -1915,7 +1866,7 @@ Deno.test(async function allTests(t) {
         new Stripe("sk_test_unused").webhooks.generateTestHeaderStringAsync({ payload, secret });
 
       {
-        const res = await raw("/stripe", {
+        const res = await app.request("/stripe", {
           method: "POST",
           body: payloadFor({}),
           headers: { "Content-Type": "application/json" },
@@ -1927,7 +1878,7 @@ Deno.test(async function allTests(t) {
       Deno.env.set("STRIPE_WEBHOOK_SECRET", webhookSecret);
       {
         const payload = payloadFor({});
-        const res = await raw("/stripe", {
+        const res = await app.request("/stripe", {
           method: "POST",
           body: payload,
           headers: { "Content-Type": "application/json", "stripe-signature": "t=1,v1=deadbeef" },
@@ -1937,7 +1888,7 @@ Deno.test(async function allTests(t) {
       }
       {
         const payload = payloadFor({ payment_status: "unpaid" });
-        const res = await raw("/stripe", {
+        const res = await app.request("/stripe", {
           method: "POST",
           body: payload,
           headers: { "Content-Type": "application/json", "stripe-signature": await sign(payload) },
@@ -2089,13 +2040,9 @@ Deno.test(async function allTests(t) {
       // Every value below is a published one, so these check the arithmetic
       // rather than checking it against itself.
       const fails = async (code: string) => {
-        const res = await app.request(`/query`, {
-          method: "POST",
-          headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-          body: JSON.stringify({ lang: "sql", code, args: [] }),
-        });
+        const res = await ask(jwt, code);
         assertEquals(res.status, 400, code);
-        return await res.text();
+        return res.text;
       };
       const five = `(select 1 as x, 3 as y union all select 2, 5 union all select 3, 7
                      union all select 4, 9 union all select 5, 11)`;
@@ -2509,13 +2456,9 @@ Deno.test(async function allTests(t) {
           [`select shop, seasonal(shop, 2) over (order by day) as z from ${T}`, "cannot add up"],
         ] as const
       ) {
-        const res = await app.request(`/query`, {
-          method: "POST",
-          headers: new Headers({ Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" }),
-          body: JSON.stringify({ lang: "sql", code, args: [] }),
-        });
+        const res = await ask(jwt, code);
         assertEquals(res.status, 400);
-        const body = await res.text();
+        const body = res.text;
         assert(body.includes(said), `expected "${said}" in: ${body}`);
       }
     }
@@ -2565,14 +2508,14 @@ Deno.test(async function allTests(t) {
 
       // ...and back again, which AlaSQL does do correctly.
       const back = await rows(
-        `select * from (${""}select team, quarter, headcount from @table:${wide} unpivot (headcount for quarter in (q1, q2))) u pivot (sum(headcount) for quarter)`,
+        `select * from (select team, quarter, headcount from @table:${wide} unpivot (headcount for quarter in (q1, q2))) u pivot (sum(headcount) for quarter)`,
       );
       assertEquals([col(back, "q1"), col(back, "q2")], ["10,4", "12,5"]);
 
       // qualify filters on the window it computes, which is what makes an as-of
       // join one statement: the latest row at or before each date.
       const asof = await rows(
-        `select w.team, u.quarter, u.headcount from @table:${wide} w join (${""}select team, quarter, headcount from @table:${wide} unpivot (headcount for quarter in (q1, q2))) u on u.team = w.team qualify row_number() over (partition by w.team order by u.headcount desc) = 1 order by w.team`,
+        `select w.team, u.quarter, u.headcount from @table:${wide} w join (select team, quarter, headcount from @table:${wide} unpivot (headcount for quarter in (q1, q2))) u on u.team = w.team qualify row_number() over (partition by w.team order by u.headcount desc) = 1 order by w.team`,
       );
       assertEquals([col(asof, "team"), col(asof, "headcount")], ["eng,ops", "12,5"]);
 
@@ -2591,26 +2534,18 @@ Deno.test(async function allTests(t) {
           [`select q1 from @table:${wide} where q1 = @table:${cfg}`, "cannot be used as a single value"],
         ] as const
       ) {
-        const res = await app.request(`/query`, {
-          method: "POST",
-          headers: new Headers({ Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" }),
-          body: JSON.stringify({ lang: "sql", code, args: [] }),
-        });
+        const res = await ask(jwt, code);
         assertEquals(res.status, 400, `expected a 400 for: ${code}`);
-        const body = await res.text();
+        const body = res.text;
         assert(body.includes(said), `expected "${said}" in: ${body}`);
       }
     }
 
     // A malformed query is a 400 naming the line, not a generic 500.
     {
-      const res = await app.request(`/query`, {
-        method: "POST",
-        headers: new Headers({ Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" }),
-        body: JSON.stringify({ lang: "sql", code: `select * fromm 1`, args: [] }),
-      });
+      const res = await ask(jwt, `select * fromm 1`);
       assertEquals(res.status, 400);
-      const body = await res.text();
+      const body = res.text;
       assert(body.includes("Line 1"), `expected a caret-positioned error, got: ${body}`);
     }
 
@@ -2621,13 +2556,9 @@ Deno.test(async function allTests(t) {
         data: [arrayify([{ name: "population", type: "num", key: 0 }]), { 0: 42 }],
       });
       await put(jwt, `/library/table:${hand.documentId}`, {});
-      const res = await app.request(`/query`, {
-        method: "POST",
-        headers: new Headers({ Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" }),
-        body: JSON.stringify({ lang: "sql", code: `select populaton from @table:${hand.documentId}`, args: [] }),
-      });
+      const res = await ask(jwt, `select populaton from @table:${hand.documentId}`);
       assertEquals(res.status, 400);
-      const body = await res.text();
+      const body = res.text;
       assert(body.includes("populaton"), `expected the bad column named, got: ${body}`);
       assert(body.includes("population"), `expected a nearest-match suggestion, got: ${body}`);
 
@@ -2637,17 +2568,9 @@ Deno.test(async function allTests(t) {
       // nothing while still passing.
       const mistyped = hand.documentId.slice(0, -1) + (hand.documentId.endsWith("x") ? "y" : "x");
       assert(mistyped !== hand.documentId, "the typo must not be the id it is a typo of");
-      const typo = await app.request(`/query`, {
-        method: "POST",
-        headers: new Headers({ Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" }),
-        body: JSON.stringify({
-          lang: "sql",
-          code: `select * from @table:${mistyped}`,
-          args: [],
-        }),
-      });
+      const typo = await ask(jwt, `select * from @table:${mistyped}`);
       assertEquals(typo.status, 400);
-      const typoBody = await typo.text();
+      const typoBody = typo.text;
       assert(
         typoBody.includes(`table:${hand.documentId}`),
         `expected the nearest real sheet named, got: ${typoBody}`,
@@ -2675,13 +2598,9 @@ Deno.test(async function allTests(t) {
         (d.data[0] as Query).code = `select * from @query:${selfRef.documentId}`;
       });
 
-      const res = await app.request(`/query`, {
-        method: "POST",
-        headers: new Headers({ Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" }),
-        body: JSON.stringify({ lang: "sql", code: `select * from @query:${selfRef.documentId}`, args: [] }),
-      });
+      const res = await ask(jwt, `select * from @query:${selfRef.documentId}`);
       assertEquals(res.status, 400);
-      const body = await res.text();
+      const body = res.text;
       assert(body.includes("cycle"), `expected a cycle error, got: ${body}`);
       assert(
         body.includes(`@query:${selfRef.documentId} -> @query:${selfRef.documentId}`),
@@ -2707,13 +2626,9 @@ Deno.test(async function allTests(t) {
         args: [],
       });
       assertEquals(ok.data.slice(1), [{ t: 7 }]);
-      const res = await app.request(`/query`, {
-        method: "POST",
-        headers: new Headers({ Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" }),
-        body: JSON.stringify({ lang: "sql", code: `using @${snips} select {{totl}} as t`, args: [] }),
-      });
+      const res = await ask(jwt, `using @${snips} select {{totl}} as t`);
       assertEquals(res.status, 400);
-      const said = await res.text();
+      const said = res.text;
       for (const part of ["Did you mean", "{{total}}", "Source", "Fix"]) assert(said.includes(part), said);
 
       // A second source, and a query that answers name and expr: the same expansion, one door.
@@ -2733,11 +2648,7 @@ Deno.test(async function allTests(t) {
         args: [],
       });
       assertEquals(many.data.slice(1), [{ t: 7, r: 2, m: 5 }]);
-      const clash = await app.request(`/query`, {
-        method: "POST",
-        headers: new Headers({ Authorization: `Bearer ${jwt}`, "Content-Type": "application/json" }),
-        body: JSON.stringify({ lang: "sql", code: `using @${snips}, @${snips} select 1 as x`, args: [] }),
-      });
+      const clash = await ask(jwt, `using @${snips}, @${snips} select 1 as x`);
       assertEquals(clash.status, 400);
     }
   });
@@ -3371,17 +3282,9 @@ Deno.test(async function allTests(t) {
     });
     await put(jwt, `/library/table:${byHand.documentId}`, {});
     const arithmetic = async (id: string) => {
-      const res = await app.request("/query", {
-        method: "POST",
-        headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-        body: JSON.stringify({
-          lang: "sql",
-          code: `select sum(qty) as sum_qty, avg(qty) as avg_qty, count(qty) as n_qty from @${id}`,
-        }),
-      });
-      const said = await res.text();
-      assert(res.ok, `arithmetic over @${id}: ${res.status} ${said}`);
-      return (JSON.parse(said).data as Table)[1];
+      const res = await ask(jwt, `select sum(qty) as sum_qty, avg(qty) as avg_qty, count(qty) as n_qty from @${id}`);
+      assert(res.status === 200, `arithmetic over @${id}: ${res.status} ${res.text}`);
+      return (JSON.parse(res.text).data as Table)[1];
     };
     assertEquals(await arithmetic(gapId), await arithmetic(`table:${byHand.documentId}`));
     assertEquals(Number((await arithmetic(gapId)).avg_qty), 2, "the gap is not a reading of zero");
@@ -3455,13 +3358,9 @@ Deno.test(async function allTests(t) {
       assertEquals(win.map((r) => r.stage), [`load @${id}`, "plan", "engine", "windows", "total"]);
       assertEquals(win.at(-1)!.rows_out, 1, "the profile counts what the windows pass kept");
       const refusal = async (code: string) => {
-        const res = await app.request(`/query`, {
-          method: "POST",
-          headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-          body: JSON.stringify({ lang: "sql", code, args: [] }),
-        });
+        const res = await ask(jwt, code);
         assertEquals(res.status, 400, code);
-        return await res.text();
+        return res.text;
       };
       assert((await refusal(`explain describe @${id}`)).includes("profiles a query"));
       assert(
@@ -3485,13 +3384,9 @@ Deno.test(async function allTests(t) {
       const codesId = `table:${codes.documentId}`;
       await put(jwt, `/library/${codesId}`, {});
       const fails = async (code: string) => {
-        const res = await app.request(`/query`, {
-          method: "POST",
-          headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-          body: JSON.stringify({ lang: "sql", code, args: [] }),
-        });
+        const res = await ask(jwt, code);
         assertEquals(res.status, 400, code);
-        return await res.text();
+        return res.text;
       };
       // Aliased and bare, and a number beside them, all in one statement: the
       // rewrite has to leave min(n) alone or it answers "5" as text.
@@ -3536,13 +3431,9 @@ Deno.test(async function allTests(t) {
       });
       const badId = `table:${bad.documentId}`;
       await put(jwt, `/library/${badId}`, {});
-      const res = await app.request(`/query`, {
-        method: "POST",
-        headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-        body: JSON.stringify({ lang: "sql", code: `select sum(price) as total from @${badId}`, args: [] }),
-      });
+      const res = await ask(jwt, `select sum(price) as total from @${badId}`);
       assertEquals(res.status, 400);
-      const said = await res.text();
+      const said = res.text;
       for (const part of ["usd", '"n/a"', "row 2", "price"]) assert(said.includes(part), `${part} missing: ${said}`);
       // describe still works on it: a broken sheet is the one you need to inspect.
       const [, ...rows] = (await runs(`describe @${badId}`)).data as Table;
@@ -3559,12 +3450,8 @@ Deno.test(async function allTests(t) {
       const mineId = `table:${mine.documentId}`;
       await put(jwt, `/library/${mineId}`, {});
       const { jwt: stranger } = await usr("mallory-outsider@example.com");
-      const res = await app.request(`/query`, {
-        method: "POST",
-        headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${stranger}` }),
-        body: JSON.stringify({ lang: "sql", code: `select * from @${mineId}`, args: [] }),
-      });
-      assertEquals(res.status, 403, `a stranger's query should be refused as access, got: ${await res.text()}`);
+      const res = await ask(stranger, `select * from @${mineId}`);
+      assertEquals(res.status, 403, `a stranger's query should be refused as access, got: ${res.text}`);
     }
   });
 
@@ -3649,10 +3536,6 @@ Deno.test(async function allTests(t) {
     }
   });
 
-  // Number("") is 0, so a blank cell in a numeric column summed, averaged and plotted as a reading of zero rather
-  // than as a reading nobody took: AlaSQL skips a null and counts a "", and its avg() over ["1","2","3"] answers 41
-  // because "+" concatenated them first. checkColumnTypes() is now the one place a cell becomes what its column says
-  // it is, and it is the only coercion there is.
   await t.step("A column spelled the old way is read, queried and still checked", async () => {
     // The bug this whole list exists because of: the page wrote "pct" for a
     // percentage, nothing else knew the word, and NUMERIC_TYPES therefore
@@ -3693,13 +3576,9 @@ Deno.test(async function allTests(t) {
       data: [arrayify([{ name: "took", type: "duration", key: 0 }]), { 0: "1:30" }, { 0: "1:5" }],
     });
     await put(jwt, `/library/table:${stopped.documentId}`, {});
-    const halted = await app.request("/query", {
-      method: "POST",
-      headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-      body: JSON.stringify({ lang: "sql", code: `select * from @table:${stopped.documentId}`, args: [] }),
-    });
+    const halted = await ask(jwt, `select * from @table:${stopped.documentId}`);
     assertEquals(halted.status, 400);
-    const stops = await halted.text();
+    const stops = halted.text;
     assert(stops.includes(`row 2 of @table:${stopped.documentId}, column "took"`), stops);
     assert(stops.includes("h:mm"), stops);
 
@@ -3712,20 +3591,12 @@ Deno.test(async function allTests(t) {
       await put(jwt, `/library/table:${doc.documentId}`, {});
       return `table:${doc.documentId}`;
     };
-    const ask = async (code: string) => {
-      const res = await app.request("/query", {
-        method: "POST",
-        headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-        body: JSON.stringify({ lang: "sql", code, args: [] }),
-      });
-      return { status: res.status, text: await res.text() };
-    };
     const eur = await ledger("eur", "money:EUR", ["12.5", 12.5, ""]);
     const gbp = await ledger("gbp", "money:GBP", [1]);
     const dollars = await ledger("usd_col", "usd", [2]);
     const usdCode = await ledger("usd_code", "money:USD", [3]);
     const eurAgain = await ledger("eur2", "money:EUR", [4]);
-    const sums = await ask(`select sum(eur) as s, count(eur) as n from @${eur}`);
+    const sums = await ask(jwt, `select sum(eur) as s, count(eur) as n from @${eur}`);
     assertEquals(sums.status, 200, sums.text);
     assertEquals(
       JSON.parse(sums.text).data[1],
@@ -3733,15 +3604,15 @@ Deno.test(async function allTests(t) {
       "a string and a number both store as 12.5, a blank is null",
     );
     const word = await ledger("eur", "money:EUR", ["abc"]);
-    const wordRefused = await ask(`select * from @${word}`);
+    const wordRefused = await ask(jwt, `select * from @${word}`);
     assertEquals(wordRefused.status, 400);
     assert(wordRefused.text.includes("money:EUR, so a number or a blank"), wordRefused.text);
     for (const type of ["money:eur", "money:EURO", "money:"]) {
-      const shapeless = await ask(`select * from @${await ledger("x", type, [1])}`);
+      const shapeless = await ask(jwt, `select * from @${await ledger("x", type, [1])}`);
       assertEquals(shapeless.status, 400, type);
       assert(shapeless.text.includes("money:EUR"), `${type}: ${shapeless.text}`);
     }
-    const mixed = await ask(`select a.eur + b.gbp as t from @${eur} a, @${gbp} b`);
+    const mixed = await ask(jwt, `select a.eur + b.gbp as t from @${eur} a, @${gbp} b`);
     assertEquals(mixed.status, 400, mixed.text);
     assert(mixed.text.includes("money:EUR") && mixed.text.includes("money:GBP"), mixed.text);
     for (
@@ -3752,7 +3623,7 @@ Deno.test(async function allTests(t) {
         `select a.eur + b.gbp total from @${eur} a, @${gbp} b`,
         `select (a.eur) + b.gbp "t" from @${eur} a, @${gbp} b`,
       ]
-    ) { assertEquals((await ask(code)).status, 400, code); }
+    ) { assertEquals((await ask(jwt, code)).status, 400, code); }
     for (
       const code of [
         `select a.eur + b.eur2 as t from @${eur} a, @${eurAgain} b`,
@@ -3760,7 +3631,7 @@ Deno.test(async function allTests(t) {
         `select a.usd_col + b.usd_code as t from @${dollars} a, @${usdCode} b`,
       ]
     ) {
-      const ok = await ask(code);
+      const ok = await ask(jwt, code);
       assertEquals(ok.status, 200, `${code}: ${ok.text}`);
     }
     // The where clause, each case and each join's on read as comparisons: two currencies on the two sides
@@ -3786,7 +3657,7 @@ Deno.test(async function allTests(t) {
         [`select case a.eur when b.gbp then 1 else 0 end as v from @${eur} a, @${gbp} b`, "a case"],
       ]
     ) {
-      const refused = await ask(code);
+      const refused = await ask(jwt, code);
       assertEquals(refused.status, 400, `${code}: ${refused.text}`);
       assert(refused.text.includes(clause), `${code}: ${refused.text}`);
       assert(refused.text.includes("money:EUR") && refused.text.includes("money:GBP"), refused.text);
@@ -3803,12 +3674,12 @@ Deno.test(async function allTests(t) {
         `select a.eur from @${eur} a join @${eur} b on a.eur = b.eur`,
       ]
     ) {
-      const ok = await ask(code);
+      const ok = await ask(jwt, code);
       assertEquals(ok.status, 200, `${code}: ${ok.text}`);
     }
     // A name typed two currencies across the loaded sheets names both sheets.
     const other = await ledger("eur", "money:GBP", [5]);
-    const twice = await ask(`select a.eur + 1 as t from @${eur} a, @${other} b`);
+    const twice = await ask(jwt, `select a.eur + 1 as t from @${eur} a, @${other} b`);
     assertEquals(twice.status, 400, twice.text);
     assert(twice.text.includes(eur) && twice.text.includes(other), twice.text);
 
@@ -3817,18 +3688,21 @@ Deno.test(async function allTests(t) {
     {
       const rows = (r: { text: string }) => JSON.parse(r.text).data.slice(1);
       const ok = await ask(
+        jwt,
         `select sum(a.eur) + sum(convert(b.usd_col, 'USD', 'EUR', 0.5)) as t from @${eur} a, @${dollars} b`,
       );
       assertEquals(ok.status, 200, ok.text);
       assertEquals(rows(ok), [{ t: 28 }], "25 euros plus one dollar at 0.5 on each of three joined rows");
-      const each = await ask(`select convert(eur, 'EUR', 'USD', 2) as v from @${eur}`);
+      const each = await ask(jwt, `select convert(eur, 'EUR', 'USD', 2) as v from @${eur}`);
       assertEquals(rows(each), [{ v: 25 }, { v: 25 }, { v: null }], "a blank amount answers null");
       const wrongFrom = await ask(
+        jwt,
         `select a.eur + convert(b.usd_col, 'EUR', 'USD', 1.1) as t from @${eur} a, @${dollars} b`,
       );
       assertEquals(wrongFrom.status, 400, wrongFrom.text);
       assert(wrongFrom.text.includes("usd_col"), wrongFrom.text);
       const wrongTo = await ask(
+        jwt,
         `select sum(a.eur) + sum(convert(b.usd_col, 'USD', 'GBP', 0.8)) as t from @${eur} a, @${dollars} b`,
       );
       assertEquals(wrongTo.status, 400, wrongTo.text);
@@ -3841,10 +3715,10 @@ Deno.test(async function allTests(t) {
           "'USD', 'EUR', 'x'",
         ]
       ) {
-        const refused = await ask(`select convert(eur, ${call}) as v from @${eur}`);
+        const refused = await ask(jwt, `select convert(eur, ${call}) as v from @${eur}`);
         assertEquals(refused.status, 400, `${call}: ${refused.text}`);
       }
-      const word = await ask(`select convert('abc', 'USD', 'EUR', 2) as v from @${eur}`);
+      const word = await ask(jwt, `select convert('abc', 'USD', 'EUR', 2) as v from @${eur}`);
       assertEquals(word.status, 400, word.text);
     }
 
@@ -3867,11 +3741,11 @@ Deno.test(async function allTests(t) {
           `select sum(a.eur + b.gbp) as t from @${eur} a, @${gbp} b`,
         ]
       ) {
-        const res = await ask(code);
+        const res = await ask(jwt, code);
         assertEquals(res.status, 400, `${code}: ${res.text}`);
         assert(res.text.includes("money:EUR") && res.text.includes("money:GBP"), res.text);
       }
-      const named = await ask(`using @${snipId} select sum({{fee}}) as t from @${eur} a`);
+      const named = await ask(jwt, `using @${snipId} select sum({{fee}}) as t from @${eur} a`);
       assertEquals(named.status, 200, named.text);
     }
 
@@ -3884,13 +3758,9 @@ Deno.test(async function allTests(t) {
       data: [arrayify([{ name: "share", type: "percentag", key: 0 } as unknown as Col]), { 0: "" }],
     });
     await put(jwt, `/library/table:${typo.documentId}`, {});
-    const refused = await app.request("/query", {
-      method: "POST",
-      headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-      body: JSON.stringify({ lang: "sql", code: `select * from @table:${typo.documentId}`, args: [] }),
-    });
+    const refused = await ask(jwt, `select * from @table:${typo.documentId}`);
     assertEquals(refused.status, 400);
-    const said = await refused.text();
+    const said = refused.text;
     assert(said.includes("percentage"), `the refusal should name the nearest type it knows: ${said}`);
 
     // Matched against every spelling and answered with what it means. Searching
@@ -3900,26 +3770,22 @@ Deno.test(async function allTests(t) {
       data: [arrayify([{ name: "share", type: "PCT", key: 0 } as unknown as Col]), { 0: "" }],
     });
     await put(jwt, `/library/table:${shouted.documentId}`, {});
-    const yelled = await app.request("/query", {
-      method: "POST",
-      headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-      body: JSON.stringify({ lang: "sql", code: `select * from @table:${shouted.documentId}`, args: [] }),
-    });
-    const about = await yelled.text();
+    const yelled = await ask(jwt, `select * from @table:${shouted.documentId}`);
+    const about = yelled.text;
     assert(
       about.includes("set that column's type to percentage"),
       `PCT should be pointed at percentage, not at whatever is nearest among the writable names: ${about}`,
     );
     // describe is the way back in: a sheet this refuses is the one it exists to
     // let somebody look at.
-    const seen = await app.request("/query", {
-      method: "POST",
-      headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-      body: JSON.stringify({ lang: "sql", code: `describe @table:${typo.documentId}`, args: [] }),
-    });
+    const seen = await ask(jwt, `describe @table:${typo.documentId}`);
     assertEquals(seen.status, 200, "describe still answers on a sheet whose types are wrong");
   });
 
+  // Number("") is 0, so a blank cell in a numeric column summed, averaged and plotted as a reading of zero rather
+  // than as a reading nobody took: AlaSQL skips a null and counts a "", and its avg() over ["1","2","3"] answers 41
+  // because "+" concatenated them first. checkColumnTypes() is now the one place a cell becomes what its column says
+  // it is, and it is the only coercion there is.
   await t.step("Null, empty and zero stay different", async () => {
     const { jwt } = await usr("nils@example.com");
     const hand = automerge.create<{ data: Sheet["data"] }>({
@@ -3977,13 +3843,9 @@ Deno.test(async function allTests(t) {
     // A blank that reaches a function is refused by name rather than read as a
     // zero, which is what silently pulled a median and a mad toward it.
     {
-      const res = await app.request(`/query`, {
-        method: "POST",
-        headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
-        body: JSON.stringify({ lang: "sql", code: `select mad(array(reading)) as m from @${id}`, args: [] }),
-      });
+      const res = await ask(jwt, `select mad(array(reading)) as m from @${id}`);
       assertEquals(res.status, 400);
-      const said = await res.text();
+      const said = res.text;
       assert(said.includes("filter the blanks out"), said);
     }
   });
@@ -4642,12 +4504,7 @@ Deno.test(async function allTests(t) {
   // every reader downstream see one body per run exactly as they do from a feed that answers in one page.
   await t.step("A feed that answers in pages is read to the end", async () => {
     const { jwt } = await usr("pia@example.com");
-    const feed = async (data: NetHttp) => {
-      const hand = automerge.create<Sheet>({ type: "net-http", data: [data] });
-      const id = `net-http:${hand.documentId}`;
-      await put(jwt, `/library/${id}`, {});
-      return id;
-    };
+    const feed = (data: NetHttp) => netFeed(jwt, data);
     const ids = {
       // Each on its own host: two sheets on one host take turns across cycles,
       // which is a fact about the gap and not about paging.
@@ -4809,7 +4666,7 @@ Deno.test(async function allTests(t) {
 
     // These feeds have answered. Parked out of every later step's clock: a step
     // that re-polls a hundred-page sheet it does not care about spends the
-    // suite's ten seconds walking it.
+    // suite's CPU budget walking it.
     for (const id of Object.values(ids)) netDue.set(id, Number.MAX_SAFE_INTEGER);
   });
 
@@ -4819,12 +4676,7 @@ Deno.test(async function allTests(t) {
   // and BODY_CAP draw -- a feed that stops exactly at the cap, and one whose pages sum past it.
   await t.step("Paging refuses the sheets it cannot follow, and follows the odd ones it can", async () => {
     const { jwt } = await usr("bree@example.com");
-    const feed = async (data: NetHttp) => {
-      const hand = automerge.create<Sheet>({ type: "net-http", data: [data] });
-      const id = `net-http:${hand.documentId}`;
-      await put(jwt, `/library/${id}`, {});
-      return id;
-    };
+    const feed = (data: NetHttp) => netFeed(jwt, data);
     const ids = {
       noParam: await feed({ url: "https://noparam.paged.test/feed", interval: 3600, page_by: "page" }),
       noPath: await feed({
@@ -5231,7 +5083,7 @@ Deno.test(async function allTests(t) {
 
     // Parked out of every later step's clock, the way the step before parks its
     // own: a step that re-polls a hundred-page sheet it does not care about
-    // spends the suite's ten seconds walking it.
+    // spends the suite's CPU budget walking it.
     for (const id of Object.values(ids)) netDue.set(id, Number.MAX_SAFE_INTEGER);
     hostDue.clear();
   });
@@ -5243,12 +5095,7 @@ Deno.test(async function allTests(t) {
   // rows, for a feed that hands back two on purpose.
   await t.step("A feed can replace or upsert its runs rather than append", async () => {
     const { jwt } = await usr("nell@example.com");
-    const feed = async (data: NetHttp) => {
-      const hand = automerge.create<Sheet>({ type: "net-http", data: [data] });
-      const id = `net-http:${hand.documentId}`;
-      await put(jwt, `/library/${id}`, {});
-      return id;
-    };
+    const feed = (data: NetHttp) => netFeed(jwt, data);
     const ids = {
       replaced: await feed({ url: "https://replaced.keep.test/feed", interval: 3600, mode: "replace" }),
       failing: await feed({ url: "https://failing.keep.test/feed", interval: 3600, mode: "replace" }),
@@ -5539,12 +5386,7 @@ Deno.test(async function allTests(t) {
   // each stored as the JSON array it means, so a feed in any of them is the sheet a JSON feed is.
   await t.step("A feed's body is parsed by the type it declares", async () => {
     const { jwt } = await usr("orla@example.com");
-    const feed = async (url: string, extra: Record<string, unknown> = {}) => {
-      const hand = automerge.create<Sheet>({ type: "net-http", data: [{ url, interval: 3600, ...extra }] });
-      const id = `net-http:${hand.documentId}`;
-      await put(jwt, `/library/${id}`, {});
-      return id;
-    };
+    const feed = (url: string, extra: Record<string, unknown> = {}) => netFeed(jwt, { url, interval: 3600, ...extra });
     const ids = {
       csv: await feed("https://csv.body.test/feed"),
       tsv: await feed("https://tsv.body.test/feed"),
@@ -5600,10 +5442,6 @@ Deno.test(async function allTests(t) {
       gzipParquet: await feed("https://gzipparquet.body.test/feed"),
       gzipPar1Csv: await feed("https://gzippar1csv.body.test/feed"),
     };
-    const gzip = async (body: string | Uint8Array<ArrayBuffer>) =>
-      new Uint8Array(
-        await new Response(new Blob([body]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer(),
-      );
     const zippedJson = await gzip(`[{"n":1}]`);
     const zippedCsv = await gzip("a,b\n1,2\n");
     // Four times the cap out of a few hundred bytes. The refusal must name what
@@ -6257,10 +6095,6 @@ Deno.test(async function allTests(t) {
     const id = `net-http:${hand.documentId}`;
     await put(jwt, `/library/${id}`, {});
 
-    const gzip = async (text: string) =>
-      new Uint8Array(
-        await new Response(new Blob([text]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer(),
-      );
     const pad = (n: number) => `[{"pad":"${"x".repeat(n)}"}]`;
     // Each page decompresses to 70% of BODY_CAP -- comfortably under it alone
     // -- but two of them together are 40% over.
@@ -6310,12 +6144,7 @@ Deno.test(async function allTests(t) {
   // schemes are, and asserting it a second time here would say nothing new.
   await t.step("A NUL byte in a polled body is a named refusal", async () => {
     const { jwt } = await usr("nerea@example.com");
-    const feed = async (url: string) => {
-      const hand = automerge.create<Sheet>({ type: "net-http", data: [{ url, interval: 3600 }] });
-      const id = `net-http:${hand.documentId}`;
-      await put(jwt, `/library/${id}`, {});
-      return id;
-    };
+    const feed = (url: string) => netFeed(jwt, { url, interval: 3600 });
     const ids = {
       raw: await feed("https://nulraw.body.test/feed"),
       escaped: await feed("https://nulescaped.body.test/feed"),
@@ -6325,11 +6154,7 @@ Deno.test(async function allTests(t) {
     // which are text, and store like any other six.
     const nulBody = `{"d":"a\u0000b"}`;
     const escaped = String.raw`{"d":"a\u0000b"}`;
-    const zipped = new Uint8Array(
-      await new Response(
-        new Blob(["a\nx\u0000y\n"]).stream().pipeThrough(new CompressionStream("gzip")),
-      ).arrayBuffer(),
-    );
+    const zipped = await gzip("a\nx\u0000y\n");
     const fetcher = (url: string) =>
       Promise.resolve(
         url.startsWith("https://nulraw.")

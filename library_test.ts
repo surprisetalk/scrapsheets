@@ -1782,10 +1782,6 @@ Deno.test("renaming a row in a sorted library renames the sheet on that row", as
   assertEquals(renamed.map((r) => [r.id, r.data.name]), [[firstId, "renamed"]], "the rename names the row's own sheet");
 });
 
-// The sync server refuses a viewer's write, and a bundled sheet has no document
-// of this browser's to write to at all. Both keep their arrangement here: the
-// patches folded into a partial of data[0], merged back over the document on the
-// way in.
 Deno.test("a remembered header lays its types over the server's guesses", () => {
   const cols = [{ name: "a", type: "num" }, { name: "b", type: "text" }];
   assertEquals(
@@ -1892,6 +1888,10 @@ Deno.test("many sheets are shared four at a time, a refusal about the address st
   );
 });
 
+// The sync server refuses a viewer's write, and a bundled sheet has no document
+// of this browser's to write to at all. Both keep their arrangement here: the
+// patches folded into a partial of data[0], merged back over the document on the
+// way in.
 Deno.test("an arrangement this browser has to keep is held by column key", () => {
   type Column = Record<string, unknown>;
   const cols: Column[] = [{ key: "a", name: "a", type: "text" }, { key: "b", name: "b", type: "text", sort: "desc" }];
