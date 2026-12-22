@@ -3237,10 +3237,18 @@ Deno.test(async function allTests(t) {
     assert((await quoted.text()).includes("Line 4"), "a quoted newline still advances the line count");
 
     // A quote left open takes every row under it into one cell, and in the last column the counts still match.
-    const open = await importCsv('item,size\nbolt,5"\nnut,3\n');
+    const open = await importCsv('item,size\nbolt,"5\nnut,3\n');
     const openSaid = await open.text();
     assertEquals(open.status, 400, openSaid);
     assert(openSaid.includes("Line 2") && openSaid.includes("never closes"), openSaid);
+
+    // A quote opens a field only at its start, as in a paste: two inch marks do not pair up across lines.
+    const inches = await importCsv('item,size\nbolt,6"\nnut,8" x 4"\n');
+    const { sheet_id: inches_id } = await inches.json();
+    assertEquals((await get<unknown[]>(jwt, `/sheet/${inches_id}`)).slice(1), [
+      { item: "bolt", size: '6"' },
+      { item: "nut", size: '8" x 4"' },
+    ]);
 
     // 4 of 5 numbers used to make the column numeric and turn the fifth into NaN.
     const mixed = await importCsv("qty\n1\n2\n3\n4\nn/a\n");

@@ -424,8 +424,9 @@ export const codexRef = (id) => {
 export const CODEX_PREVIEW_MAX = 100;
 
 // Answers what opens at `i` and where it ends, as AlaSQL's lexer reads it: a string, a comment, a quoted name, or
-// null for code. A name holds no ', which is how the lexer tells `[it]` from the array `['it']`. An unterminated string
-// runs to the end; an unterminated comment or name is code, which the engine refuses. The two bounds keep a run of
+// null for code. A name holds no ', which is how the lexer tells `[it]` from the array `['it']`. A string that nothing
+// else closes ends at its last escaped quote, so `'\'` is a backslash. An unterminated string runs to the end; an
+// unterminated comment or name is code, which the engine refuses. The two bounds keep a run of
 // openers that never close linear.
 const spansOf = (code) => {
   const lastClose = code.lastIndexOf("*/");
@@ -434,8 +435,10 @@ const spansOf = (code) => {
     const ch = code[i];
     let end = i + 1;
     if (ch === "'" || ch === '"') {
-      while (end < code.length && code[end] !== ch) end += code[end] === "\\" ? 2 : 1;
-      return { kind: "string", end: Math.min(end + 1, code.length) };
+      let escaped = code.length - 1;
+      for (; end < code.length && code[end] !== ch; end++)
+        if (code[end] === "\\" && code[++end] === ch) escaped = end;
+      return { kind: "string", end: (end < code.length ? end : escaped) + 1 };
     }
     if (ch === "-" && code[end] === "-") {
       while (end < code.length && code[end] !== "\n" && code[end] !== "\r") end++;
@@ -454,19 +457,28 @@ const spansOf = (code) => {
   };
 };
 
-// The text with every string emptied and each position kept, for a pass that reads words.
-const blankStrings = (code) => {
-  const spanAt = spansOf(code);
+// The text with every span of the kinds in `blanks` replaced and each position kept, for a pass that reads words. A ref
+// is stepped over whole: its id may hold `--`, which starts a comment anywhere else.
+const blankSpans = (code, blanks) => {
+  const spanAt = spansOf(code), ref = /@[a-z-]+:[A-Za-z0-9_-]+/y;
   let out = "";
   for (let i = 0; i < code.length;) {
-    const span = spanAt(i), end = span?.end ?? i + 1;
-    out += span?.kind === "string" ? `'${" ".repeat(Math.max(0, end - i - 2))}'` : code.slice(i, end);
-    i = end;
+    ref.lastIndex = i;
+    const span = spanAt(i), text = span ? code.slice(i, span.end) : ref.exec(code)?.[0] ?? code[i];
+    out += blanks[span?.kind]?.(text) ?? text;
+    i += text.length;
   }
   return out;
 };
+// The newlines of a comment keep the line numbers.
+const comment = (text) => text.replace(/[^\r\n]/g, " ");
+const string = (text) => `'${" ".repeat(Math.max(0, text.length - 2))}'`;
+const blankComments = (code) => blankSpans(code, { comment });
+const blankStrings = (code) => blankSpans(code, { comment, string });
 
-export const scanRefs = (code) => {
+export const scanRefs = (raw) => {
+  // A comment is blanked, so no later pass reads a quote or a bracket in it.
+  const code = blankComments(raw);
   const spanAt = spansOf(code);
   let out = "", name = 0;
   const ids = [], cells = [];
@@ -474,9 +486,7 @@ export const scanRefs = (code) => {
     const ch = code[i], span = i < name ? null : spanAt(i);
     if (span?.kind === "name") name = span.end;
     else if (span) {
-      // A comment is blanked, so no later pass reads a quote or a bracket in it. Its newlines keep the line numbers.
-      const text = code.slice(i, span.end);
-      out += span.kind === "comment" ? text.replace(/[^\r\n]/g, " ") : text;
+      out += code.slice(i, span.end);
       i = span.end - 1;
       continue;
     }
@@ -1283,6 +1293,7 @@ export const checkQueryRows = (total, id) => {
 };
 
 const CLAUSE = /\b(select|from|where|group|having|order|limit|offset|union|except|intersect|qualify|pivot|unpivot)\b/gi;
+const SET_ARM = /\b(?:union|except|intersect)\s+(?:all\s+)?select\b/gi;
 const clauseAt = (s, depth, level, from, to) => {
   let last = null;
   for (let m; (m = findAt(s, depth, CLAUSE, level, from, to)); from = m.index + m[0].length) last = m[1].toLowerCase();
@@ -1384,11 +1395,18 @@ const checkJoinRows = (sql, docs) => {
   // A bracket's own bracket opens before it, so one forward pass settles them all.
   const scope = new Map([[-1, -1]]);
   for (const o of new Set(held)) if (o >= 0) scope.set(o, single.has(o) ? o : scope.get(held[o]));
-  for (const walked of Map.groupBy(refs, ({ index }) => scope.get(held[index])).values()) {
-    const product = walked.reduce((n, { rows }) => n * rows, 1);
+  // Each arm of a union walks its own from clause, so the arms of one scope add. A quoted name is not the word.
+  const cuts = [...blankSpans(sql, { string, name: string }).matchAll(SET_ARM)].map((m) => m.index);
+  for (const [o, walked] of Map.groupBy(refs, ({ index }) => scope.get(held[index]))) {
+    const level = o < 0 ? 0 : depth[o] + 1;
+    const own = cuts.filter((at) => depth[at] === level && (o < 0 || held[at] === o));
+    const arms = [...Map.groupBy(walked, ({ index }) => own.findLastIndex((at) => at < index)).values()];
+    const product = arms.reduce((sum, arm) => sum + arm.reduce((n, { rows }) => n * rows, 1), 0);
     if (product <= MAX_JOIN_ROWS) continue;
     throw new Error(explain(`This query joins more rows than one run is allowed.`, {
-      Received: `${product} pairs to walk: ${walked.map(({ name, rows }) => `${name} (${rows})`).join(" × ")}`,
+      Received: `${product} pairs to walk: ${
+        arms.map((arm) => arm.map(({ name, rows }) => `${name} (${rows})`).join(" × ")).join(" + ")
+      }`,
       Limit: `${MAX_JOIN_ROWS} pairs across the from clause of one query, counted before any where or on`,
       Source: walked.some(({ name }) => !name.startsWith("@"))
         ? "the sheets and series() joined in this query"
@@ -1553,8 +1571,7 @@ export const checkResultColumns = (cols, rows, known = [], code = "") => {
 export const MAX_NAMES = 500;
 
 export const namesIn = (code) => {
-  // Refs first: an id may hold `--`, which starts a comment anywhere else.
-  let text = blankStrings(code.replace(/@[a-z-]+:[A-Za-z0-9_-]+/g, " "));
+  let text = blankStrings(code).replace(/@[a-z-]+:[A-Za-z0-9_-]+/g, " ");
   // An alias this statement gives its OWN result is blanked everywhere it is
   // spelled again, not only at its own `as`: a cohort table's `as cohort`
   // reads again in its own `group by cohort` and `c.cohort`, and a window's
@@ -2459,7 +2476,8 @@ const selectSpans = (code, depth) => {
  * this existed. A type is a hint about an answer the engine already computed, so
  * an expression nobody anticipated costs the hint and never the answer.
  */
-export const selectTypes = (code, nameToType) => {
+export const selectTypes = (raw, nameToType) => {
+  const code = blankComments(raw);
   const depth = topLevel(code);
   const out = {};
   for (const [a, b] of selectSpans(code, depth)) {
@@ -4556,7 +4574,10 @@ export const register = (alasql) => {
     }));
   };
 
-  // From-functions. AlaSQL's own range() yields empty objects and unnest() throws.
+  // From-functions. AlaSQL's own range() yields empty objects, as many as it is asked for, and unnest() throws.
+  alasql.from.RANGE = () => {
+    throw fail("range()", "a from-function that yields rows", "range()", "read days from series(start, stop) instead");
+  };
   alasql.from.UNNEST = (arr, _opts, cb, idx, query) => {
     if (!Array.isArray(arr)) throw fail("unnest()", "an array", show(arr), "pass a json array column");
     let res = arr.map((

@@ -36,7 +36,7 @@ port module Main exposing
     , chartKinds
     , chartPoints
     , chartPointsMax
-    , chartRuns
+    , chartRunsIn
     , chartSpan
     , civilDays
     , clampIndex
@@ -413,11 +413,8 @@ parseCsvHelper remaining current inQuotes row rows =
             else if char == ',' && not inQuotes then
                 parseCsvHelper rest "" False (String.trim current :: row) rows
 
-            else if char == '\n' && not inQuotes then
+            else if (char == '\n' || char == '\u{000D}') && not inQuotes then
                 parseCsvHelper rest "" False [] (closeCsvRow current row rows)
-
-            else if char == '\u{000D}' && not inQuotes then
-                parseCsvHelper rest current False row rows
 
             else
                 parseCsvHelper rest (current ++ String.fromChar char) inQuotes row rows
@@ -2298,7 +2295,6 @@ type alias Table =
 type alias Query_ =
     { lang : String
     , code : String
-    , examples : List String
     , cols : D.Value
     }
 
@@ -2947,10 +2943,9 @@ docDecoder =
                         D.field "data" <|
                             D.index 0 <|
                                 D.map Query
-                                    (D.map4 Query_
+                                    (D.map3 Query_
                                         (D.field "lang" D.string)
                                         (D.field "code" D.string)
-                                        (D.maybe (D.field "examples" (D.list D.string)) |> D.map (Maybe.withDefault []))
                                         (D.maybe (D.field "cols" D.value) |> D.map (Maybe.withDefault (E.object [])))
                                     )
 
@@ -12499,7 +12494,7 @@ chartFold series =
                         ( name
                         , ps
                             -- Sorted by day rather than left in arrival order,
-                            -- the way chartRuns places them: a bucket is a
+                            -- the way chartRunsIn places them: a bucket is a
                             -- stretch of time, and the query's `order by x` is a
                             -- string order, which a day column with inconsistent
                             -- zero-padding ("2024-1-5" before "2024-01-10")
@@ -12529,7 +12524,7 @@ chartFold series =
 {-| The earliest and the latest day the chart holds, or `Nothing` when any x of
 any series is not a day.
 
-Lifted out of `chartRuns` because an annotation is placed against the same span
+Apart from `chartRunsIn` because an annotation is placed against the same span
 and by the same rule, and a mark half a pixel off the point it is about is a
 picture that argues with itself. It is also the one question "is this axis time?"
 is asked as.
@@ -12566,22 +12561,14 @@ chartAt ( first, last ) day =
     iif (last == first) 400 (60 + (toFloat (day - first) / toFloat (last - first)) * 720)
 
 
-{-| Every series at its place across the plot, split into the runs that are
-drawn as one unbroken line. `Nothing` when any x of any series is not a day:
-the axis is then one place per distinct label, the way it always was.
+{-| Every series at its place across `span`, split into the runs that are drawn
+as one unbroken line. The caller names the span, from `chartSpan`, so that two
+scales share one axis.
 
-On a day axis the ends are the earliest and the latest day any series holds, a
-point sits at its own day between them, and a step wider than twice that
+A point sits at its own day between the ends, and a step wider than twice that
 series' median step is a gap in the data rather than a stretch of line nobody
 measured, so the run ends there and the next one starts after it.
 
--}
-chartRuns : List ( String, List ( String, Float ) ) -> Maybe (List ( String, List (List ( Float, Float )) ))
-chartRuns series =
-    Maybe.map (\span -> chartRunsIn span series) (chartSpan series)
-
-
-{-| The same over a span the caller names, so that two scales share one axis.
 -}
 chartRunsIn : ( Int, Int ) -> List ( String, List ( String, Float ) ) -> List ( String, List (List ( Float, Float )) )
 chartRunsIn span series =
@@ -12978,7 +12965,7 @@ viewChart cfg tbl =
                                     (\run ->
                                         let
                                             -- A run holds at least one point:
-                                            -- chartRuns drops the empty ones and
+                                            -- chartRunsIn drops the empty ones and
                                             -- chartPoints makes a series out of a
                                             -- point.
                                             first =
@@ -13442,18 +13429,6 @@ viewQueryEditor model query =
                         , H.button [ A.class "x", A.attribute "aria-label" "dismiss this error", A.onClick (DocError ""), S.color "#c00", S.marginLeft "0.5rem" ] [ text "×" ]
                         ]
                     ]
-        , if List.isEmpty query.examples then
-            text ""
-
-          else
-            H.div [ S.displayFlex, S.flexWrapWrap, S.gapRem 0.25, S.padding "0.5rem 0.75rem", S.backgroundColor "#f0f0f0", S.borderTop "1px solid #ddd" ]
-                (List.map
-                    (\example ->
-                        H.button [ A.class "mono", A.onClick (InputChange QueryCode example), S.fontSizeRem 0.75, S.padding "0.125rem 0.375rem" ]
-                            [ text (iif (String.length example > 40) (String.left 40 example ++ "…") example) ]
-                    )
-                    query.examples
-                )
         , if List.isEmpty sheetRefs then
             text ""
 

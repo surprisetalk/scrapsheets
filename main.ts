@@ -1423,6 +1423,17 @@ const jsonBody = async (c: Context): Promise<Record<string, unknown>> => {
   return body as Record<string, unknown>;
 };
 
+/** Automerge reads a whole number past 2^53 back as a BigInt, which no JSON
+ * writer takes. */
+const numbered = (v: unknown): unknown =>
+  typeof v === "bigint"
+    ? Number(v)
+    : Array.isArray(v)
+    ? v.map(numbered)
+    : v !== null && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype
+    ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, numbered(x)]))
+    : v;
+
 /** A document's rows, or a refusal. A claimed document is the caller's own, so
  * `data` may be anything, and one without it threw out of a destructure. */
 const docData = (hand: { doc: () => { data?: unknown } | undefined }, sheet_id: string): unknown[] => {
@@ -1435,7 +1446,7 @@ const docData = (hand: { doc: () => { data?: unknown } | undefined }, sheet_id: 
       Fix: `re-create the sheet, or claim it again with PUT /library/${sheet_id}`,
     });
   }
-  return data;
+  return numbered(data) as unknown[];
 };
 
 // --- seeding
@@ -5606,7 +5617,8 @@ export const pollNetSheet = async (
         shape?: Record<string, string> | null;
       };
     }[] = await sql`
-      select net_id, meta from net where sheet_id = ${sheet_id} order by net_id desc limit 1
+      select net_id, meta from net where sheet_id = ${sheet_id} and meta->>'scheme' is null
+      order by net_id desc limit 1
     `;
     const was = prev?.meta ?? {};
     if (was.cursor) carried.cursor = String(was.cursor);
@@ -6086,11 +6098,12 @@ export const flushWebhooks = async (fetcher = safeFetch, now = Date.now()): Prom
   const hooks: { webhook_id: string; sheet_id: string; url: string; failures: number; doc_id: string }[] = await sql`
     select w.webhook_id, w.sheet_id, w.url, w.failures, s.doc_id from webhook w inner join sheet s using (sheet_id)
     where s.doc_id = any(${doc_ids}) and w.failures < ${WEBHOOK_FAILS_MAX}
-    order by s.doc_id, w.webhook_id
+    order by array_position(${doc_ids}::text[], s.doc_id), w.webhook_id
   `;
   // Cleared only once the query answered, so a database that blinked loses
   // nothing; and announced again when the flush could not take them all. The
-  // cut falls between documents, or the next flush posts one's hooks again.
+  // cut falls between documents, or the next flush posts one's hooks again. The
+  // document announced first goes first, so one that keeps changing starves none.
   for (const doc_id of doc_ids) touched.delete(doc_id);
   let end = WEBHOOK_FLUSH_MAX;
   while (end < hooks.length && hooks[end].doc_id === hooks[end - 1].doc_id) end++;
@@ -7921,10 +7934,7 @@ app.put("/library/:id", async (c) => {
   grantSync(usr_id, doc_id);
   const row_0 = await automerge
     .find<{ data: Table }>(doc_id as AnyDocumentId)
-    // Automerge reads a whole number past 2^53 back as a BigInt, which the jsonb insert cannot serialize.
-    .then((hand) =>
-      JSON.parse(JSON.stringify(hand.doc()?.data?.[0] ?? {}, (_, v) => typeof v === "bigint" ? Number(v) : v))
-    )
+    .then((hand) => numbered(hand.doc()?.data?.[0] ?? {}) as Table[0])
     .catch(() => {
       bad(404, `The document behind that sheet never arrived.`, {
         Expected: `automerge document ${doc_id} to be reachable`,
@@ -8906,9 +8916,11 @@ const parseDelimited = (
           currentField += char;
         }
       } else {
-        if (char === '"')
+        // A quote opens a field only at its start: `6" bolt` is text.
+        if (char === '"' && !currentField.trim()) {
           inQuotes = true;
-        else if (char === delimiter) {
+          currentField = "";
+        } else if (char === delimiter) {
           currentRow.push(currentField);
           currentField = "";
         } else if (char === "\n" || (char === "\r" && nextChar === "\n")) {

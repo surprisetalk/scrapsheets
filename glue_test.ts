@@ -580,6 +580,7 @@ Deno.test({
     // An answer the engine has, held back until the test opens its gate.
     const gates: Record<string, PromiseWithResolvers<void>> = {};
     const ran: string[] = [];
+    let feedLog = (): unknown => ({ data: [[]] });
     const page = await glue("http://localhost/net-socket:feed1", {
       stored: { user: { usr_id: "u1", jwt: "a-token" } },
       docs: {
@@ -590,7 +591,7 @@ Deno.test({
         plain1: table("plain cell"),
         q1: { type: "query", data: [{ lang: "sql", code: "select 1 as n", cols: {} }] },
       },
-      respond: (url) => ({ data: url.includes("/net/") ? [[]] : [] }),
+      respond: (url) => url.includes("/net/") ? feedLog() : { data: [] },
       watching: {
         sheets: (...args: Parameters<typeof sheets>) => {
           const made = sheets(...args);
@@ -634,6 +635,18 @@ Deno.test({
     slow2.resolve(table("late cell"));
     await page.settle();
     assertEquals(open(), [feed], "and the find given up on does not close it");
+
+    // One poll at a time, so an older answer never lands after a newer one; and one left behind says nothing.
+    const slowLog = Promise.withResolvers<unknown>();
+    feedLog = () => slowLog.promise;
+    timers.fire(10_000);
+    await page.settle();
+    assertEquals(polls(), 0, "a poll still waiting for its answer has not planned the next");
+    await page.go("/table:countries");
+    slowLog.reject(new Error("the feed's log never came"));
+    await page.settle();
+    assert(!page.text().includes("never came"), "the error of a poll left behind is not put on the next sheet");
+    assertEquals(polls(), 0, "and it plans no other");
 
     // A sheet the page makes for itself outranks a find it was waiting on.
     await page.go("/table:plain1");

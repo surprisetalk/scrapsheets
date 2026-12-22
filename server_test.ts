@@ -4120,8 +4120,8 @@ Deno.test(async function allTests(t) {
         crowd.push(`table:${doc.documentId}`);
         await put(jwt, `/library/table:${doc.documentId}`, {});
       }
-      const ordered = await sql`select sheet_id from sheet where sheet_id = any(${crowd}) order by doc_id`;
-      const [full, cut, late] = ordered.map((r: { sheet_id: string }) => r.sheet_id);
+      // The sheet that changed first goes first, whatever its id sorts as.
+      const [full, cut, late] = crowd;
       hookBucket(full).rows = -1_000_000_000;
       for (const [id, n] of [[full, 995], [cut, 10], [late, 1]] as const) {
         await sql`
@@ -5249,7 +5249,8 @@ Deno.test(async function allTests(t) {
     assertEquals(ran.meta.status, 200);
     assert(ran.meta.cursor > new Date(first).toISOString(), `the watermark moves to the run, got ${ran.meta.cursor}`);
 
-    // The schedule carries on from the backfill's own start, validators and all.
+    // The schedule carries on from the backfill's own start, validators and all, past a delivery that is not a poll.
+    assertEquals((await deliver(feed_id, `[{"n":0}]`)).status, 200);
     await pollNetSheet(feed_id, feed.documentId, (url, headers, _method, body) => {
       seen.push({ url, headers: { ...headers }, body });
       return answer(3);
@@ -5473,7 +5474,7 @@ Deno.test(async function allTests(t) {
     const { jwt } = await usr("huge-check@example.com");
     const hand = automerge.create<Sheet>({
       type: "table",
-      data: [arrayify([{ name: "n", type: "num", key: "0", check: { max: 1e18 } }]), { 0: 1 }],
+      data: [arrayify([{ name: "n", type: "num", key: "0", check: { max: 1e18 } }]), { 0: 1e18 }],
     });
     const res = await app.request(`/library/table:${hand.documentId}`, {
       method: "PUT",
@@ -5483,6 +5484,11 @@ Deno.test(async function allTests(t) {
     assertEquals(res.status, 201, await res.text());
     const [{ row_0 }] = await sql`select row_0 from sheet where doc_id = ${hand.documentId}`;
     assertEquals(row_0["0"].check, { max: 1e18 }, "the stored row keeps the number a number");
+    const [head, row] = await get<[Record<string, { check: unknown }>, unknown]>(
+      jwt,
+      `/sheet/table:${hand.documentId}`,
+    );
+    assertEquals([head["0"].check, row], [{ max: 1e18 }, { n: 1e18 }], "and a read answers it");
   });
 
   await t.step("run now: a runaway interval must not break freshness for the whole account", async () => {

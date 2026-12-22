@@ -1128,12 +1128,15 @@
 
           // What the open sheet has running: its socket, its poll, and the two
           // timers a portal's socket waits on.
-          let ws, netInterval, retryTimer, portalTimeout;
+          let ws, netTimer, retryTimer, portalTimeout;
+          // Counts the feeds stopped, so a poll that answers after its sheet was left knows it.
+          let stops = 0;
           // True once a sheet's feed was stopped to look for the next one, until
           // a sheet is drawn.
           let left = false;
           const closeLive = () => {
-            clearInterval(netInterval);
+            stops++;
+            clearTimeout(netTimer);
             clearTimeout(retryTimer);
             clearTimeout(portalTimeout);
             // A close() of ours reports 1005, which a portal's onclose would
@@ -1316,17 +1319,13 @@
               connect();
             }
             if (type.startsWith("net-") || type === "alert") {
-              const fetchNet = catchy(async () => {
+              const loadNet = async () => {
                 const token = getAuthToken();
                 if (!token) {
-                  app.ports.docQueried.send({
-                    id,
-                    data: [[
-                      { key: "created_at", name: "created_at", type: "timestamp" },
-                      { key: "body", name: "body", type: "json" },
-                    ]],
-                  });
-                  return;
+                  return [[
+                    { key: "created_at", name: "created_at", type: "timestamp" },
+                    { key: "body", name: "body", type: "json" },
+                  ]];
                 }
                 const res = await fetch(`${API_BASE}/net/${id}`, {
                   headers: { Authorization: `Bearer ${token}` },
@@ -1336,14 +1335,22 @@
                     `Could not load net data (${res.status}): ${await errorText(res)}`,
                   );
                 }
-                const body = await res.json();
-                app.ports.docQueried.send({
-                  id,
-                  data: [Object.values(body.data[0]), ...body.data.slice(1)],
-                });
-              }, 'fetchNet');
-              fetchNet();
-              netInterval = setInterval(fetchNet, 10000);
+                const { data: [cols, ...rows] } = await res.json();
+                return [Object.values(cols), ...rows];
+              };
+              // The next poll is planned once this one settles, so an older answer never lands after a newer one.
+              const mine = stops;
+              const pollNet = catchy(async () => {
+                try {
+                  const data = await loadNet();
+                  if (mine === stops) app.ports.docQueried.send({ id, data });
+                } catch (error) {
+                  if (mine === stops) throw error;
+                } finally {
+                  if (mine === stops) netTimer = setTimeout(pollNet, 10000);
+                }
+              }, 'pollNet');
+              pollNet();
               if (type === "net-socket") {
                 const url = doc.data?.[0]?.url ?? "";
                 const notify = (message) =>

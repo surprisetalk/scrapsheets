@@ -308,8 +308,9 @@ is `postgresql://postgres@127.0.0.1:5434/postgres`; tests need none. Deploy firs
 One file on purpose; the header comment says why. The `// ---` sections, in file order:
 
 `refusals` · `secrets & crypto` · `webhook signing` · `types` · `sheet & query core` · `database` · `app & middleware` ·
-`seeding` · `automerge sync` · `live portals` · `public routes` · `status` · `delivery signatures` · `delivery budgets`
-· `net-http polling` · `alerts` · `authenticated routes` · `freshness` · `sharing` · `secrets` · `import/export` ·
+`seeding` · `automerge sync` · `live portals` · `public routes` · `audit` · `status` · `delivery signatures` ·
+`delivery budgets` · `quotas` · `net-http polling` · `outbound webhooks` · `alerts` · `authenticated routes` ·
+`shop moderation` · `freshness` · `sharing` · `pre-flight` · `run now` · `secrets` · `import` ·
 `codex (external databases)` · `mcp`
 
 **Sheets**
@@ -743,7 +744,7 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   answer in one map keyed by `[sheet id, code]`, beside `deps` (every sheet id the run read, nested runs included, with
   the first heads it read) and `depth` (the longest ref chain below it). A shelf document's heads are `"bundled"`. A hit
   reads every dep's heads again, and any difference is a miss. A hit is served only while the path above plus its
-  `depth` stays under `MAX_REF_DEPTH`. `VOLATILE` tests the raw text with string literals blanked, and a statement it
+  `depth` stays under `MAX_REF_DEPTH`. `VOLATILE` tests the raw text, string literals included, and a statement it
   matches is never cached, nor is a query that reads through one, nor a refusal. `QUERY_CACHE_MAX` bounds the map. With
   no `heads`, nothing is cached. `index.html` passes the ready handle's `heads().join()`.
 - A run is typed and checked against the sheets it read alone, as on the server: `runSql` answers their column names as
@@ -1012,10 +1013,10 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   scales.
 - Box: `chartSql` aggregates `min`, `BOX_QUANTILES`, `max` per x and filters null y; `chartBoxes` reads it. `series` or
   `y2` on a box is refused.
-- Day axis: `chartRuns` places by day when every x `parseDay`s, sorts each series, and breaks a run at twice the median
-  step. Bars stay ordinal. `chartFold` folds a series past `chartPointsMax` into bucket means; the settings count what
-  folded. `chartSpan` over `y` and `y2` together / `chartAt` place both scales and the annotations alike. The x labels
-  are both scales' too, in row order.
+- Day axis: `chartRunsIn` places by day when `chartSpan` reads every x as a day, sorts each series, and breaks a run at
+  twice the median step. Bars stay ordinal. `chartFold` folds a series past `chartPointsMax` into bucket means; the
+  settings count what folded. `chartSpan` over `y` and `y2` together / `chartAt` place both scales and the annotations
+  alike. The x labels are both scales' too, in row order.
 - Annotations: `{ at, label }` in `data[0]`, edited through `parseAnnotation`, written by `InputChange ChartAnnotations`
   through `changeDoc`. A mark with no span or no parseable day is not drawn.
 - Legend: `legendLayout` wraps by estimated width, bounded by `legendMax` ("+N more"). `plotTop` grows 14 per extra row
@@ -1076,8 +1077,6 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   frame, and then a mark the plan did not expect counts where it sits.
 - A codex table whose name holds a dash or space has no ref form.
 - A codex ref in a page query refuses at `CODEX_PREVIEW_MAX` rows, the server at more than that.
-- `scanRefs` reads a ref inside a `--` SQL comment, so a commented-out codex ref still opens a far connection and can
-  refuse 413.
 - The history compare reads columns by name and position: a renamed column reads as one added and one removed, and two
   blank-named columns compare in position.
 - Search reads a `json` cell's text, so a number list that draws a sparkline matches "1, 2", and a null nested in a

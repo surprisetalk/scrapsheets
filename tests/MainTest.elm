@@ -641,11 +641,13 @@ suite =
                         [ parseCsv "name,note\u{000D}\n\"Ann\",\"a\nb\"\u{000D}\n"
                         , parseCsv "6\" bolt, steel\nnut, brass"
                         , parseCsv "\"a, b\"\n\"\"\n\nc"
+                        , parseCsv "a,b\u{000D}1,2\n3,4"
                         ]
                             |> Expect.equal
                                 [ [ [ "name", "note" ], [ "Ann", "a\nb" ] ]
                                 , [ [ "6\" bolt", "steel" ], [ "nut", "brass" ] ]
                                 , [ [ "a, b" ], [ "" ], [ "c" ] ]
+                                , [ [ "a", "b" ], [ "1", "2" ], [ "3", "4" ] ]
                                 ]
                 ]
             , describe "parseJson"
@@ -2635,3 +2637,8 @@ extentOf cells =
 peers : String -> List Peer
 peers json =
     D.decodeString D.value json |> Result.toMaybe |> Maybe.andThen (peersFrom >> Result.toMaybe) |> Maybe.withDefault []
+
+
+chartRuns : List ( String, List ( String, Float ) ) -> Maybe (List ( String, List (List ( Float, Float )) ))
+chartRuns series =
+    Maybe.map (\span -> chartRunsIn span series) (chartSpan series)

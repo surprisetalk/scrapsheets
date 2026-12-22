@@ -29,6 +29,7 @@ import {
   knownType,
   MAX_EXTREMES,
   MAX_JOIN_ROWS,
+  namesIn,
   NUMERIC_TYPES,
   planQuery,
   register,
@@ -48,8 +49,8 @@ type Engine = {
 };
 
 // Both engines are set up the way their own host sets them up: RECORDSET so the
-// column list comes back beside the rows then
-// register(), then a SHEET from-function reading the request-scoped params.
+// column list comes back beside the rows, then register(), then a SHEET
+// from-function reading the request-scoped params.
 const engines: [string, Engine][] = [["server", server as Engine], ["page", page as Engine]];
 for (const [, engine] of engines) {
   engine.options.modifier = "RECORDSET";
@@ -333,6 +334,7 @@ Deno.test("a comment, a string or a quoted name never hides the refs after it, i
       ["select x /* not @table:u */ from @table:t", ["table:t"], { x: 1 }],
       [`select "it's" as a, x from @table:t`, ["table:t"], { a: "it's", x: 1 }],
       [`select "it's" as a, sum(x) over (order by x) as s from @table:t`, ["table:t"], { a: "it's", s: 1 }],
+      [`select "\\" as a, x from @table:t`, ["table:t"], { a: "\\", x: 1 }],
       [`select 'it\\'s' as a, x from @table:t`, ["table:t"], { a: "it's", x: 1 }],
       ["select 'it''s @table:u' as a, x from @table:t", ["table:t"], { a: "it's @table:u", x: 1 }],
       [`select "@table:u" as a, x from @table:t`, ["table:t"], { a: "@table:u", x: 1 }],
@@ -384,6 +386,7 @@ Deno.test("series() is charged to the join it sits in, before the engine runs", 
     const spelled of [
       "series('2000-01-01','2200-01-01'||'')",
       "series('2000-01-01', now() || '')",
+      'series("2000-01-01", "2200-01-01"||"")',
       "series('2000-01-01', date_add('day', 1 + 1, now()))",
       "series('2000-01-01', date_add('day', 1, date_trunc('month', now())))",
       "series('2000-01-01', date_add('day', 1, 'Jan 1, 2200'))",
@@ -395,11 +398,30 @@ Deno.test("series() is charged to the join it sits in, before the engine runs", 
     ]
   ) {
     const from = `${spelled} a, ${spelled} b`;
-    for (const code of [`select count(*) as n from ${from}`, `select "it's" as s, count(*) as n from ${from}`])
+    for (const s of ["", `"it's" as s, `, ...(spelled.includes("'") ? [] : [`'\\' as s, `])]) {
+      const code = `select ${s}count(*) as n from ${from}`;
       assert(assertThrows(() => plan(code), Error, "joins more rows").message.includes("(100000)"), code);
+    }
   }
   assertThrows(() => plan(`select count(*) as n from @table:t t, ${long} a`), Error, "@table:t (200) × series(");
   plan("select count(*) as n from @table:t t, series('2026-01-01','2026-12-31') a");
+  // The arms of a union each walk their own from clause, so they add. A quoted name is not the word.
+  const decades =
+    "select date from series('2010-01-01','2019-12-31') union all select date from series('2020-01-01','2029-12-31')";
+  for (const [name, engine] of engines) {
+    serveSheets(engine);
+    assertEquals(engine(plan(decades).sql, [loaded]).data.length, 7305, `${name}: two calendars, one after the other`);
+  }
+  const wide = "select a.x from @table:t a, series('2000-01-01','2100-01-01') b";
+  assertThrows(() => plan(`${wide} union all ${wide}`), Error, "joins more rows");
+  assertThrows(() => plan(`${decades} union all select a.date from ${long} a, ${long} b`), Error, "joins more rows");
+  assertThrows(
+    () => plan(`select count(*) as n from ${long} \`union select\`, ${long} b`),
+    Error,
+    "joins more rows",
+  );
+  for (const [name, engine] of engines)
+    assertThrows(() => engine("select count(*) as n from range(1, 10) a"), Error, "range()", name);
   plan(`select count(*) as n from @table:t t, @table:t u, (select count(*) as k from ${long} a) m`);
   // A calendar up to today is charged the days it walks, however its ends spell today.
   for (
@@ -982,6 +1004,15 @@ Deno.test("the page engine still needs min_text(), and still has the UDFs", () =
     selectTypes(`select kmeans(3, array(x), array(y)) as c, kmeans_assign(c, x, y) as g from @table:t`, {}),
     { c: "json", g: "int" },
   );
+  // A comment is not the item beside it.
+  assertEquals(selectTypes("select @table:a--b.x + 1 as k, price as p from @table:t", { price: "usd" }), {
+    p: "usd",
+  });
+  for (const note of ["-- it's the price", "/* (one */"]) {
+    const code = `select price as p ${note}\n, count(*) as n from @table:t`;
+    assertEquals(selectTypes(code, { price: "usd" }), { p: "usd", n: "int" }, code);
+    assertEquals(namesIn(code), ["price"], code);
+  }
   // Three blobs far apart, each point a fixed offset from its blob's middle.
   // The same call twice and the same call in each engine answer the same
   // centroids, and each centroid lands on a middle.
