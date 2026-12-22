@@ -404,6 +404,12 @@ Deno.test("a query is one select of data, and no text in it reaches the engine a
         "show tables",
         "source 'deno.json'",
         "with a as (select 1 as x) select x from a",
+        `search ex(${run}) from ?`,
+        "search return (x->toUpperCase() as k) from ?",
+        `search / where(\`\`${run}\`\`) from ?`,
+        "search / set(x = 2) from ?",
+        "search / as @params return (x as k) from ?",
+        "select x from ? where exists (search / as @leak return (x as k) from ?)",
       ]
     ) {
       let said: unknown;
@@ -417,6 +423,16 @@ Deno.test("a query is one select of data, and no text in it reaches the engine a
       if (code.includes(" in (")) assert(said instanceof Array || typeof said === "string", code);
       else assert(typeof said === "string", `${name} answered ${JSON.stringify(said)} to: ${code}`);
     }
+    // What one query named is gone before the next reads.
+    assertEquals(ask("search / as @leak return (@leak->x as k) from ?").data, [{ k: "a" }], name);
+    assertEquals(ask("select @leak as k").data, [{ k: undefined }], name);
+    // A list of literals is one set, whatever is in it.
+    for (const [list, kept] of [["1, null", [1]], ["-1, 'b'", [-1, "b"]], ["'\"]', 1", [1]]] as [string, unknown[]][]) {
+      const rows = [[1, -1, "b", null].map((x) => ({ x }))];
+      const got = (not: string) =>
+        (engine(`select x from ? where x ${not} in (${list})`, rows) as { data: Row[] }).data.map(({ x }) => x);
+      assertEquals([got(""), got("not")], [kept, [1, -1, "b"].filter((x) => !kept.includes(x))], `${name}: ${list}`);
+    }
     // An arrow reads what the data holds, and nothing the language put there.
     assertEquals(
       ask("select o->b->0->c as c, o->('b')->length as n, o->constructor as k, x->0 as f, o->none->way as w from ?")
@@ -424,6 +440,35 @@ Deno.test("a query is one select of data, and no text in it reaches the engine a
       [{ c: 7, n: 1, k: undefined, f: "a", w: undefined }],
       name,
     );
+  }
+});
+
+Deno.test("every shop template runs in the page engine", () => {
+  const { from, fn } = page as unknown as Record<"from" | "fn", Record<string, unknown>>;
+  const had = [from.HTTP, fn.http];
+  // Every key a template reads off a response answers one more of the same, a few levels down.
+  const answer = (depth: number): unknown =>
+    new Proxy({}, {
+      get: (_, key) => typeof key === "string" && depth ? answer(depth - 1) : undefined,
+      ownKeys: () => ["a"],
+      getOwnPropertyDescriptor: () => ({
+        value: depth ? answer(depth - 1) : "a",
+        configurable: true,
+        enumerable: true,
+      }),
+    });
+  from.HTTP = () => answer(4);
+  fn.http = () => ({ res: "text" });
+  try {
+    const codes = [...Deno.readTextFileSync("examples.sql").matchAll(/"code"\s*:\s*"((?:[^"\\]|\\[^])*)"/g)]
+      .map(([, code]) => code.replaceAll("\n", "").replace(/\\(.)/g, (_, ch) => ch === "n" ? "\n" : ch));
+    assert(codes.length >= 20, `examples.sql holds ${codes.length} templates`);
+    for (const code of codes) {
+      const { sql, cells } = scanRefs(code);
+      assert(Array.isArray((page(planQuery(sql, cells, {}, {}).sql) as { data: unknown }).data), code);
+    }
+  } finally {
+    [from.HTTP, fn.http] = had;
   }
 });
 

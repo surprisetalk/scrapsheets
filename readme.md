@@ -679,9 +679,10 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 - Samplers: `sample_uniform`, `sample_normal`, `sample_triangular`, read back by `percentile()`. Never `Math.random`:
   each call seeds mulberry32 from an FNV-1a hash of the whole call. A non-finite draw is refused.
 - A query is a stranger's code, and AlaSQL compiles it to JavaScript text. `confine()` in `register()` wraps
-  `alasql.parse`: `checkParts()` passes one select made of the kinds in `PARTS`, with no quote, backslash or line break
-  in a name. AlaSQL's file, URL and table readers are deleted, its statement cache is off, `->` reads own fields only,
-  and a method call, an `into`, a `with` and a second statement are refused. A new kind of expression needs a name in
+  `alasql.parse`: `checkParts()` passes one select, or one `search` with the selectors in `SELECTORS`, made of the kinds
+  in `PARTS`, with no quote, backslash or line break in a name. AlaSQL's file, URL and table readers are deleted, its
+  statement cache is off, its variables are cleared before each parse but for `params`, `->` reads own fields only, and
+  a method call, an `into`, a `with` and a second statement are refused. A new kind of expression needs a name in
   `PARTS` and a hostile case in "a query is one select of data".
 - Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; the
   arms of the statement's own `union all` add, and any other set operator multiplies; `range()` is refused; a `series()`
@@ -1107,12 +1108,12 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 
 ## TODO
 
+A queue, not a history. An item with one code site is a `TODO:` comment at that site.
+
 - TODO: A query runs in a process that holds no secret, so a hole in the engine reaches nothing.
   1. Run `ala()` in a `Worker` with `deno: { permissions: "none" }`, which needs `--unstable-worker-options` in the
      `serve` task. `confine()` stays: it is the only guard on the page.
   2. End the worker at `MAX_QUERY_MS`. That also stops a runaway query, which now holds the one thread past its 504.
-
-A queue, not a history. An item with one code site is a `TODO:` comment at that site.
 
 - TODO: `deno task test` finishes in under 10 s on pc, and with another project's tests running on the Mac or on pc.
   1. Find the bottleneck first: time each jsdom file inside the parallel run, not alone. Each test in sync, library,

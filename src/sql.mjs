@@ -1943,13 +1943,12 @@ const rewriteWindows = (code) => {
   const qualFrom = qual ? qual.index + qual[0].length : 0;
   const qualTo = qual ? (qualStop ? qualStop.index : code.length) : 0;
 
-  // Everything outside the select list and the qualify clause: only row_number()
-  // works there unlifted.
+  // Everything outside the select list and the qualify clause: no window works there.
   const blank = (from, to) => " ".repeat(Math.max(0, to - from));
   const outside = code.slice(0, listStart) + blank(listStart, listEnd) +
     (qual ? code.slice(listEnd, qual.index) + blank(qual.index, qualTo) + code.slice(qualTo) : code.slice(listEnd));
-  const buried = blankStrings(outside).match(/([A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*\)\s*over\s*\(/i);
-  if (buried && buried[1].toLowerCase() !== "row_number") {
+  const buried = blankStrings(outside).match(/[A-Za-z_][A-Za-z0-9_]*\s*\([^()]*\)\s*over\s*\(/i);
+  if (buried) {
     throw new Error(explain(`A window function only works in the outermost select list.`, {
       Received: buried[0].trim(),
       Cause: "windows are computed after the engine returns its rows, so a nested one would see the wrong rows",
@@ -3329,6 +3328,7 @@ export const planQuery = (sql, cells, docs, colsOf) => {
 // NOTE: A list of the parts a query may hold. Alternative: a list of the parts it may not. Each part nobody thought of is then a way in, and AlaSQL has raw JavaScript literals, file readers, shared tables and method calls.
 const PARTS = [
   "Select",
+  "Search",
   "Expression",
   "Op",
   "UniOp",
@@ -3351,18 +3351,22 @@ const PARTS = [
   "Convert",
   "Json",
 ];
+// What the shop's templates walk a response with. Every other selector runs an expression or writes what it walks.
+const SELECTORS = ["PROP", "CHILD", "AS", "RETURN"];
+const walksOnly = ({ selectors = [] }) =>
+  selectors.every(({ srchid, args }) => SELECTORS.includes(srchid) && !(srchid === "AS" && args[0] === "params"));
 const checkParts = (ast, kinds) => {
   const refuse = (what, fix) => {
     throw new Error(explain(`A query cannot hold ${what}.`, {
-      Expected: "one select statement, made of names, literals, operators and functions",
+      Expected: "one select or search statement, made of names, literals, operators and functions",
       Source: "the SQL in this query",
       Fix: fix,
     }));
   };
   const statements = ast.statements.filter(Boolean);
-  if (statements.length !== 1 || kinds.get(statements[0].constructor) !== "Select") {
+  if (statements.length !== 1 || !["Select", "Search"].includes(kinds.get(statements[0].constructor))) {
     refuse(
-      statements.length > 1 ? "more than one statement" : "a statement that is not a select",
+      statements.length > 1 ? "more than one statement" : "a statement that is not a select or a search",
       "write one select; put a `with` step in a from-clause subquery or in its own query sheet",
     );
   }
@@ -3373,8 +3377,8 @@ const checkParts = (ast, kinds) => {
       // The engine escapes a text value and pastes a name.
       if (/[\\'`\r\n\u2028\u2029]/.test(node) || node === "__proto__" || (node.includes('"') && !NAMES.includes(key))) {
         refuse(
-          `the name ${JSON.stringify(node.slice(0, 80))}`,
-          "leave quotes, backslashes and line breaks out of a name",
+          `the name or {…} text ${JSON.stringify(node.slice(0, 80))}`,
+          "leave quotes, backslashes and line breaks out of a name, and out of a text inside {…}",
         );
       }
       continue;
@@ -3388,6 +3392,12 @@ const checkParts = (ast, kinds) => {
     const kind = kinds.get(node.constructor);
     if (!kind && Object.getPrototypeOf(node) !== Object.prototype)
       refuse("that kind of expression", "write it with a function or an operator from the reference");
+    if (kind === "Search" && (node !== statements[0] || !walksOnly(node))) {
+      refuse(
+        "that kind of search",
+        "walk with names, / and as @name, then return (…); filter in a query over the answer",
+      );
+    }
     if (node.into) refuse("an into", "a query answers rows; read them from another sheet with @query:id");
     if (kind === "FuncValue" && node.newid) refuse("a new", "call the function without it");
     if (kind === "Op" && (node.op === "!" || (node.op === "->" && kinds.get(node.right?.constructor) === "FuncValue")))
@@ -3407,6 +3417,9 @@ const confine = (alasql) => {
   const { yy } = alasql.parser, { parse } = alasql, { toJS } = yy.Op.prototype;
   const kinds = new Map(PARTS.map((name) => [yy[name], name]));
   alasql.parse = (sql) => {
+    // A search's `as @name` writes a variable that every later query in this process could read. The page sets params.
+    for (const name of Object.keys(alasql.vars)) if (name !== "params") delete alasql.vars[name];
+    alasql.sets = [];
     const ast = parse(sql);
     checkParts(ast, kinds);
     return ast;
@@ -3418,7 +3431,22 @@ const confine = (alasql) => {
   // x->name reads what the data holds, never what JavaScript puts on every value.
   alasql.utils.arrow = (of, key) =>
     of !== null && of !== undefined && typeof of !== "function" && Object.hasOwn(Object(of), key) ? of[key] : undefined;
+  // One set for each list of literals. Without its cache AlaSQL builds the set again for every row, and a null in the
+  // list voids the whole test. A parse, its compile and its run are one synchronous step, so no other query's sets land here.
+  const literal = (part) =>
+    part instanceof yy.StringValue || part instanceof yy.NumValue || part instanceof yy.NullValue ||
+    (part instanceof yy.UniOp && part.op === "-" && part.right instanceof yy.NumValue);
+  alasql.utils.within = (value, set, want) =>
+    value === null || value === undefined || Number.isNaN(value)
+      ? undefined
+      : set.has(alasql.utils.getValueOf(value)) === want;
   yy.Op.prototype.toJS = function (...at) {
+    if ((this.op === "IN" || this.op === "NOT IN") && Array.isArray(this.right) && this.right.every(literal)) {
+      const set = new Set(this.right.map((part) => part instanceof yy.UniOp ? -part.right.value : part.value));
+      return `alasql.utils.within(${this.left.toJS(...at)},alasql.sets[${alasql.sets.push(set) - 1}],${
+        this.op === "IN"
+      })`;
+    }
     if (this.op !== "->") return toJS.apply(this, at);
     const js = (part) => typeof part === "object" ? part.toJS(...at) : JSON.stringify(part);
     return `alasql.utils.arrow(${js(this.left)},${js(this.right)})`;
