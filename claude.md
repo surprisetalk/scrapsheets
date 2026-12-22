@@ -489,7 +489,9 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 `planQuery()` runs the pre-engine passes in order.
 
 - Refs: `@type:doc_id` is a sheet; `@type:doc_id.column` is a scalar from a one-row sheet. `scanRefs()` is the one
-  scanner, and it reads expanded text only. `checkRefPath` bounds depth and names a cycle; `main.ts` imports it for the
+  scanner, and it reads expanded text only. `spansOf()` is the one reader of strings (`'` and `"`), comments and quoted
+  names, as AlaSQL lexes them: a ref in a string stays text, a comment is blanked, and a ref in an array or an
+  unterminated comment is still a ref. `checkRefPath` bounds depth and names a cycle; `main.ts` imports it for the
   alert's upstream walk.
 - Codex refs: `@codex-db:<id>/<table>` is a connected database's table. `?<column>.<op>.<value>&...` after it are the
   codex filters, AND-ed, up to `CODEX_FILTERS_MAX`. `scanRefs` matches `CODEX_ID` before the generic ref and returns the
@@ -518,14 +520,14 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   case must share a currency. Each `when` is a where comparison, and a `case x when y` operand is compared with each
   `y`. Parenthesised groups, `not`, `between`, `in` lists and `like` are read. The refusal names both columns and says
   "the select list", "the where clause", "a case" or "a join's on". A literal, a scalar multiple, `coalesce`, a
-  subquery's own where or on, `having`, a case inside a select-list sum and a comment pass; it is textual. A name two
-  sheets type in two currencies is refused in those clauses only beside a second term. Sums are IEEE doubles: n
-  additions err by at most (n-1)·2^-53 of the largest partial sum; keep amounts under 2^53 cents.
-  `convert(amount, from, to, rate)` answers amount * rate in both hosts, null for a blank amount; it refuses a code that
-  is not three capitals, a rate that is not positive and finite, and an amount that is not a finite number. AlaSQL
-  reserves `convert(`, so `rewriteConvert()` in `planQuery()` writes it `[convert](` outside strings, and AlaSQL's own
-  `CONVERT` cast is unreachable. `rejectMixedCurrency` types a `convert(...)` term by its literal `to` (else untyped)
-  and refuses a bare column amount whose currency differs from a literal `from`.
+  subquery's own where or on, `having`, and a case inside a select-list sum pass; it is textual. A name two sheets type
+  in two currencies is refused in those clauses only beside a second term. Sums are IEEE doubles: n additions err by at
+  most (n-1)·2^-53 of the largest partial sum; keep amounts under 2^53 cents. `convert(amount, from, to, rate)` answers
+  amount * rate in both hosts, null for a blank amount; it refuses a code that is not three capitals, a rate that is not
+  positive and finite, and an amount that is not a finite number. AlaSQL reserves `convert(`, so `rewriteConvert()` in
+  `planQuery()` writes it `[convert](` outside strings, and AlaSQL's own `CONVERT` cast is unreachable.
+  `rejectMixedCurrency` types a `convert(...)` term by its literal `to` (else untyped) and refuses a bare column amount
+  whose currency differs from a literal `from`.
 - `rewriteExtremes()` runs first. It aims `min(x)` / `max(x)` at `min_text` / `max_text` when `x` is a bare column every
   loaded sheet types as one of `TEXT_TYPES`. It skips a windowed call, an expression, a name typed two ways, and a name
   the query aliases. `MAX_EXTREMES` bounds the calls.
@@ -579,13 +581,15 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   distance to every centroid overflows. `closest()` is the one distance for both.
 - Samplers: `sample_uniform`, `sample_normal`, `sample_triangular`, read back by `percentile()`. Never `Math.random`:
   each call seeds mulberry32 from an FNV-1a hash of the whole call. A non-finite draw is refused.
-- Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`. A
-  subquery in a from clause (after `from`, `join` or a from-clause `,`) is one row to the product around it when a
-  `SHEET()` sits in its own top-level from clause, it has no top-level `group by`, `union`, `except` or `intersect`, and
-  every select item holds an `AGGREGATES` call, no `over`, and no name `namesIn()` reads outside the calls; every ref
-  inside it multiplies into its own product, checked on its own. `AGGREGATES` is AlaSQL's grammar aggregators plus every
-  `alasql.aggr` key after `register()`; `examples_test.ts` holds it a superset of both engines'. `checkResultColumns()`
-  turns a silent undefined column into an error; `nearest()` backs every "did you mean".
+- Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; a
+  `series()` counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its
+  synonyms, one `date_add()` or `date_trunc()` of either). A subquery in a from clause (after `from`, `join` or a
+  from-clause `,`) is one row to the product around it when a `SHEET()` or a `series()` sits in its own top-level from
+  clause, it has no top-level `group by`, `union`, `except` or `intersect`, and every select item holds an `AGGREGATES`
+  call, no `over`, and no name `namesIn()` reads outside the calls; every ref inside it multiplies into its own product,
+  checked on its own. `AGGREGATES` is AlaSQL's grammar aggregators plus every `alasql.aggr` key after `register()`;
+  `examples_test.ts` holds it a superset of both engines'. `checkResultColumns()` turns a silent undefined column into
+  an error; `nearest()` backs every "did you mean".
 - AlaSQL gotchas: a `group by` expression sees an empty row, so bin in a subquery first. A throw inside a from-clause
   subquery is discarded; `formatQueryError()` restores it. `min()` / `max()` drop text. `total`, `store` and `class`
   will not parse bare. A `min()` or `max()` of two or more arguments is the scalar, not the aggregate. Never patch

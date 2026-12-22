@@ -70,7 +70,9 @@ const bundle = async (label: string, entrySource: string, out: string, external:
 };
 
 // The WASM has no JS to bundle; it is a build-time download, not a runtime one.
-const wasm = await fetch(`https://cdn.jsdelivr.net/npm/@automerge/automerge@${AUTOMERGE}/dist/automerge.wasm`);
+const wasm = await fetch(`https://cdn.jsdelivr.net/npm/@automerge/automerge@${AUTOMERGE}/dist/automerge.wasm`, {
+  signal: AbortSignal.timeout(60_000),
+});
 if (!wasm.ok) throw new Error(`jsDelivr ${wasm.status} for automerge@${AUTOMERGE} wasm`);
 await Deno.writeFile("src/automerge.wasm", new Uint8Array(await wasm.arrayBuffer()));
 console.log(`src/automerge.wasm <- @automerge/automerge@${AUTOMERGE}`);

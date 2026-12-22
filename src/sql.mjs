@@ -174,14 +174,20 @@ const truncate = (u, d) => {
 const shift = (u, n, d) => {
   const [y, m, day] = [d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()];
   const rest = [d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds()];
-  if (u === "year") return new Date(Date.UTC(y + n, m, day, ...rest));
-  if (u === "quarter") return new Date(Date.UTC(y, m + n * 3, day, ...rest));
-  if (u === "month") return new Date(Date.UTC(y, m + n, day, ...rest));
+  const months = { quarter: 3, month: 1 }[u] ?? 0;
+  if (months || u === "year") {
+    // The 31st clamps to the last day of a shorter month, as Postgres does.
+    const to = new Date(Date.UTC(months ? y : y + n, m + n * months, 1, ...rest));
+    const last = new Date(to);
+    last.setUTCMonth(to.getUTCMonth() + 1, 0);
+    to.setUTCDate(Math.min(day, last.getUTCDate()));
+    return to;
+  }
   const ms = { week: 7 * DAY, day: DAY, hour: 3600000, minute: 60000, second: 1000 }[u];
   return new Date(d.getTime() + n * ms);
 };
 
-// Whole units from a to b, so date_diff('day', x, x) is 0 and never negative-zero.
+// year, quarter and month count the calendar boundaries crossed; shorter units count whole elapsed units.
 const diff = (u, a, b) => {
   if (u === "year") return b.getUTCFullYear() - a.getUTCFullYear();
   if (u === "quarter") {
@@ -211,7 +217,7 @@ export const nthWeekday = (year, month, n) => {
 
 // --- text similarity
 
-export const levenshtein = (a, b) => {
+const levenshtein = (a, b) => {
   if (a === b) return 0;
   if (!a.length || !b.length) return a.length || b.length;
   let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
@@ -417,16 +423,67 @@ export const codexRef = (id) => {
 
 export const CODEX_PREVIEW_MAX = 100;
 
+// Answers what opens at `i` and where it ends, as AlaSQL's lexer reads it: a string, a comment, a quoted name, or
+// null for code. A name holds no ', which is how the lexer tells `[it]` from the array `['it']`. An unterminated string
+// runs to the end; an unterminated comment or name is code, which the engine refuses. The two bounds keep a run of
+// openers that never close linear.
+const spansOf = (code) => {
+  const lastClose = code.lastIndexOf("*/");
+  let noName = 0;
+  return (i) => {
+    const ch = code[i];
+    let end = i + 1;
+    if (ch === "'" || ch === '"') {
+      while (end < code.length && code[end] !== ch) end += code[end] === "\\" ? 2 : 1;
+      return { kind: "string", end: Math.min(end + 1, code.length) };
+    }
+    if (ch === "-" && code[end] === "-") {
+      while (end < code.length && code[end] !== "\n" && code[end] !== "\r") end++;
+      return { kind: "comment", end };
+    }
+    if (ch === "/" && code[end] === "*" && i + 2 <= lastClose)
+      return { kind: "comment", end: code.indexOf("*/", i + 2) + 2 };
+    // `@[` and `array[` open an array, whose items are code.
+    if (ch === "`" || (ch === "[" && i >= noName && !/(?:@|\barray)$/i.test(code.slice(Math.max(0, i - 6), i)))) {
+      const close = ch === "[" ? "]" : ch;
+      while (end < code.length && code[end] !== close && code[end] !== "'") end++;
+      if (code[end] === close) return { kind: "name", end: end + 1 };
+      if (ch === "[") noName = end;
+    }
+    return null;
+  };
+};
+
+// The text with every string emptied and each position kept, for a pass that reads words.
+const blankStrings = (code) => {
+  const spanAt = spansOf(code);
+  let out = "";
+  for (let i = 0; i < code.length;) {
+    const span = spanAt(i), end = span?.end ?? i + 1;
+    out += span?.kind === "string" ? `'${" ".repeat(Math.max(0, end - i - 2))}'` : code.slice(i, end);
+    i = end;
+  }
+  return out;
+};
+
 export const scanRefs = (code) => {
-  let out = "", inStr = false;
+  const spanAt = spansOf(code);
+  let out = "", name = 0;
   const ids = [], cells = [];
   for (let i = 0; i < code.length; i++) {
-    const ch = code[i];
-    if (ch === "'") inStr = !inStr;
-    const codex = !inStr && ch === "@" ? code.slice(i + 1).match(CODEX_ID) : null;
+    const ch = code[i], span = i < name ? null : spanAt(i);
+    if (span?.kind === "name") name = span.end;
+    else if (span) {
+      // A comment is blanked, so no later pass reads a quote or a bracket in it. Its newlines keep the line numbers.
+      const text = code.slice(i, span.end);
+      out += span.kind === "comment" ? text.replace(/[^\r\n]/g, " ") : text;
+      i = span.end - 1;
+      continue;
+    }
+    const codex = ch === "@" ? code.slice(i + 1).match(CODEX_ID) : null;
     const ref = codex
       ? [`@${codex[0]}`, codex[0]]
-      : !inStr && ch === "@"
+      : ch === "@"
       ? code.slice(i).match(/^@([a-z-]+:[A-Za-z0-9_-]+)(?:\.([A-Za-z_][A-Za-z0-9_]*))?/)
       : null;
     if (ref) {
@@ -442,7 +499,7 @@ export const scanRefs = (code) => {
 // A cell reference is only meaningful over one row, and AlaSQL would answer a
 // two-row sheet with whichever row it reached first. Both engines run this
 // after loading, so the same query fails the same way in each.
-export const checkCells = (cells, rowsOf, colsOf = {}) => {
+const checkCells = (cells, rowsOf, colsOf = {}) => {
   for (const { id, column } of cells) {
     const rows = rowsOf[id] ?? [];
     if (rows.length !== 1) {
@@ -498,11 +555,11 @@ export const checkRefPath = (path, id) => {
 // Every reader of a query's raw code (executeSql, runSql, lineage, the alert's
 // upstream walk) expands first, or it misses what the bodies read.
 
-export const SNIPPET_DEPTH_MAX = 4;
-export const SNIPPET_EXPANSIONS_MAX = 200;
+const SNIPPET_DEPTH_MAX = 4;
+const SNIPPET_EXPANSIONS_MAX = 200;
 const SNIPPET_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // REVIEW: The source bound is SNIPPET_DEPTH_MAX. Alternative: its own constant. It lets the two limits drift apart for no use we have.
-export const SNIPPET_SOURCES_MAX = SNIPPET_DEPTH_MAX;
+const SNIPPET_SOURCES_MAX = SNIPPET_DEPTH_MAX;
 const SNIPPET_SOURCE = "@[a-z-]+:[A-Za-z0-9_-]+";
 const SNIPPET_USING = new RegExp(`^\\s*using\\s+${SNIPPET_SOURCE}(?:\\s*,\\s*${SNIPPET_SOURCE})*(?=\\s)`, "i");
 
@@ -941,9 +998,7 @@ export const numericType = (type) => NUMERIC_TYPES.includes(type) || MONEY_SHAPE
 //
 // `bool` is out: its cells are not strings, and turning min(flag) into "false"
 // would be a new wrong answer in place of an old one.
-export const TEXT_TYPES = Object.keys(COLUMN_TYPES).filter((type) =>
-  COLUMN_TYPES[canonicalType(type)].json.type === "string"
-);
+const TEXT_TYPES = Object.keys(COLUMN_TYPES).filter((type) => COLUMN_TYPES[canonicalType(type)].json.type === "string");
 
 /** A type whose values sort as text: the list above, plus the enum family, which
  * carries its options in its name the way knownType() reads it. */
@@ -1185,6 +1240,7 @@ export const bound = (map, max) => {
 export const MAX_QUERY_ROWS = 200_000;
 export const MAX_QUERY_MS = 15_000;
 export const MAX_JOIN_ROWS = 10_000_000;
+const SERIES_DAYS = 100_000;
 
 // AlaSQL's grammar aggregators, then every alasql.aggr entry after register(),
 // by name. examples_test.ts holds this a superset of both engines'.
@@ -1233,7 +1289,30 @@ const clauseAt = (s, depth, level, from, to) => {
   return last;
 };
 
-export const checkJoinRows = (sql, docs) => {
+// The ends of a series() that checkJoinRows can date: a literal, today, or one date_add() or date_trunc() of either.
+const either = (...names) => names.map((name) => String.raw`\b${name}|\[${name}\]|\x60${name}\x60`).join("|");
+const LITERAL = String.raw`'[^'"\\]*'|"[^'"\\]*"`;
+// seriesEnd() splits a call on its commas, so a literal in one holds none.
+const ARG = LITERAL.replaceAll("^", "^,");
+const TODAY = String.raw`(?:${either("now", "getdate", "curdate", "current_date")})\s*\(\s*\)|` +
+  String.raw`\b(?:curdate|current_date|current_timestamp)\b`;
+const DATED = String.raw`(?:${either("date_add", "date_trunc")})\s*\(\s*(?:${ARG})\s*,` +
+  String.raw`(?:\s*[-+]?\s*(?:\d+(?:\.\d+)?|\.\d+)\s*,)?\s*(?:${ARG}|${TODAY})\s*\)`;
+const SERIES_ENDS = new RegExp(
+  String.raw`^\s*(${LITERAL}|${TODAY}|${DATED})\s*,\s*(${LITERAL}|${TODAY}|${DATED})\s*\)`,
+  "i",
+);
+const seriesEnd = (text) => {
+  const call = text.match(/^[[`]?(date_add|date_trunc)[\]`]?\s*\(([^,]*),(?:([^,]*),)?([^,]*)\)$/i);
+  if (!call) return /^['"]/.test(text) ? new Date(text.slice(1, -1)) : new Date();
+  const [, name, unit, n, of] = call;
+  // AlaSQL's own DATE_ADD is another function, and only date_add() takes a count.
+  if ((name === "date_add") !== (n !== undefined) || name !== name.toLowerCase()) return null;
+  const u = unit.trim().slice(1, -1).toLowerCase(), d = seriesEnd(of.trim());
+  return n === undefined ? truncate(u, d) : shift(u, Number(n.replace(/\s/g, "")), d);
+};
+
+const checkJoinRows = (sql, docs) => {
   // Every SHEET('id') in the scanned SQL is one from-clause occurrence; a cell
   // ref's scalar subquery is one too, over one row, so it multiplies by one.
   // AlaSQL runs a subquery in a from clause once and joins its answer, so an
@@ -1248,7 +1327,19 @@ export const checkJoinRows = (sql, docs) => {
     held.push(open.at(-1));
     if (depth[i] >= 0 && (sql[i] === "(" || sql[i] === "[")) open.push(i);
   }
-  const refs = [...sql.matchAll(/SHEET\('([^']+)'\)/g)].filter((m) => docs[m[1]]);
+  const refs = [...sql.matchAll(/SHEET\('([^']+)'\)/g)].filter((m) => docs[m[1]])
+    .map(({ index, 1: id }) => ({ index, name: `@${id}`, rows: docs[id].length }));
+  // series() is an occurrence too, one row per day.
+  // NOTE: A series() with an end that seriesEnd() cannot date is charged as the longest one. Alternative: leave it uncharged. That lets `'2200-01-01'||''` walk past the cap.
+  for (const m of sql.matchAll(/(?:\bseries|\[series\]|`series`)\s*\(/gi)) {
+    if (depth[m.index] < 0) continue;
+    const args = sql.slice(m.index + m[0].length).match(SERIES_ENDS);
+    const [from, to] = args ? [seriesEnd(args[1]), seriesEnd(args[2])] : [null, null];
+    const days = from && to ? Math.floor((to - from) / DAY) + 1 : SERIES_DAYS;
+    // A date that does not parse, or a range that runs backwards, walks nothing: the engine answers it.
+    refs.push({ index: m.index, name: from && to ? m[0] + args[0] : `${m[0]}…)`, rows: Math.max(0, days || 0) });
+  }
+  refs.sort((a, b) => a.index - b.index);
   // A subquery is judged once, off its first ref. Each `continue` leaves it
   // charged to the product around it, as before.
   const judged = new Set(), single = new Set();
@@ -1256,17 +1347,19 @@ export const checkJoinRows = (sql, docs) => {
     const o = held[at];
     if (o < 0 || sql[o] !== "(" || judged.has(o)) continue;
     judged.add(o);
+    // Before the search for the close, which reads to the end of the text when there is none.
+    const opens = /\s*select\b/iy;
+    opens.lastIndex = o + 1;
+    if (!opens.test(sql)) continue;
     const c = closeAt(sql, depth, o), level = depth[o] + 1;
     if (c < 0) continue;
-    const select = findAt(sql, depth, /\bselect\b/gi, level, o + 1, c);
-    if (!select || sql.slice(o + 1, select.index).trim() !== "") continue;
-    const from = findAt(sql, depth, /\bfrom\b/gi, level, select.index, c);
+    const from = findAt(sql, depth, /\bfrom\b/gi, level, opens.lastIndex, c);
     if (!from || from.index > at || clauseAt(sql, depth, level, o + 1, at) !== "from") continue;
     if (findAt(sql, depth, /\b(?:union|except|intersect)\b|\bgroup\s+by\b/gi, level, o + 1, c)) continue;
     const outer = held[o] + 1;
     if (!/(?:\bfrom|\bjoin|,)\s*$/i.test(sql.slice(outer, o))) continue;
     if (clauseAt(sql, depth, depth[o], outer, o) !== "from") continue;
-    const items = splitAt(sql, depth, select.index + select[0].length, from.index, level);
+    const items = splitAt(sql, depth, opens.lastIndex, from.index, level);
     const aggregated = items.every(([a, b]) => {
       if (/\bover\b/i.test(sql.slice(a, b))) return false;
       let rest = sql.slice(a, b), calls = 0;
@@ -1288,20 +1381,22 @@ export const checkJoinRows = (sql, docs) => {
   }
   // Each ref multiplies into the nearest one-row subquery around it, or into
   // the statement's own from clause.
-  const scopes = new Map();
-  for (const { index: at, 1: id } of refs) {
-    let o = held[at];
-    while (o >= 0 && !single.has(o)) o = held[o];
-    scopes.set(o, [...(scopes.get(o) ?? []), id]);
-  }
-  for (const walked of scopes.values()) {
-    const product = walked.reduce((n, id) => n * docs[id].length, 1);
+  // A bracket's own bracket opens before it, so one forward pass settles them all.
+  const scope = new Map([[-1, -1]]);
+  for (const o of new Set(held)) if (o >= 0) scope.set(o, single.has(o) ? o : scope.get(held[o]));
+  for (const walked of Map.groupBy(refs, ({ index }) => scope.get(held[index])).values()) {
+    const product = walked.reduce((n, { rows }) => n * rows, 1);
     if (product <= MAX_JOIN_ROWS) continue;
     throw new Error(explain(`This query joins more rows than one run is allowed.`, {
-      Received: `${product} pairs to walk: ${walked.map((id) => `@${id} (${docs[id].length})`).join(" × ")}`,
+      Received: `${product} pairs to walk: ${walked.map(({ name, rows }) => `${name} (${rows})`).join(" × ")}`,
       Limit: `${MAX_JOIN_ROWS} pairs across the from clause of one query, counted before any where or on`,
-      Source: "the @sheet refs joined in this query",
-      Fix: "filter each large sheet in its own query sheet first, then join those",
+      Source: walked.some(({ name }) => !name.startsWith("@"))
+        ? "the sheets and series() joined in this query"
+        : "the @sheet refs joined in this query",
+      Fix: "filter each large sheet in its own query sheet first, then join those" +
+        (walked.some(({ name }) => name.endsWith("…)"))
+          ? `; a series() whose ends this check cannot read counts as ${SERIES_DAYS} days, so write each end as a date, now(), or one date_add() or date_trunc() of either, or give the series a query sheet too`
+          : ""),
     }));
   }
 };
@@ -1458,9 +1553,8 @@ export const checkResultColumns = (cols, rows, known = [], code = "") => {
 export const MAX_NAMES = 500;
 
 export const namesIn = (code) => {
-  let text = code
-    .replace(/'[^']*'/g, "''")
-    .replace(/@[a-z-]+:[A-Za-z0-9_-]+/g, " ");
+  // Refs first: an id may hold `--`, which starts a comment anywhere else.
+  let text = blankStrings(code.replace(/@[a-z-]+:[A-Za-z0-9_-]+/g, " "));
   // An alias this statement gives its OWN result is blanked everywhere it is
   // spelled again, not only at its own `as`: a cohort table's `as cohort`
   // reads again in its own `group by cohort` and `c.cohort`, and a window's
@@ -1572,17 +1666,15 @@ const QUALIFY_WORDS =
 // a keyword inside a subquery or a quoted value is never read as a top-level one.
 const topLevel = (s) => {
   const depth = new Array(s.length).fill(-1);
-  let d = 0, inStr = false;
+  const spanAt = spansOf(s);
+  let d = 0, name = 0;
   for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (inStr) {
-      if (ch === "'") inStr = false;
+    const ch = s[i], span = i < name ? null : spanAt(i);
+    if (span?.kind === "string") {
+      i = span.end - 1;
       continue;
     }
-    if (ch === "'") {
-      inStr = true;
-      continue;
-    }
+    if (span?.kind === "name") name = span.end;
     if (ch === "(" || ch === "[") {
       depth[i] = d++;
       continue;
@@ -1787,11 +1879,10 @@ const parseCall = (code, depth, from, to, index, alias) => {
   };
 };
 
-export const rewriteWindows = (code) => {
+const rewriteWindows = (code) => {
   const depth = topLevel(code);
-  const outsideStrings = code.replace(/'[^']*'/g, "''");
   // Cheap exit: no over( and no qualify outside a string means nothing to lift.
-  if (!/\bover\s*\(/i.test(outsideStrings) && !/\bqualify\b/i.test(outsideStrings))
+  if (!/\bover\s*\(|\bqualify\b/i.test(blankStrings(code)))
     return { sql: code, windows: [], qualify: null, limit: null, offset: 0 };
 
   const select = findAt(code, depth, /\bselect\b/gi, 0);
@@ -1835,7 +1926,7 @@ export const rewriteWindows = (code) => {
   const blank = (from, to) => " ".repeat(Math.max(0, to - from));
   const outside = code.slice(0, listStart) + blank(listStart, listEnd) +
     (qual ? code.slice(listEnd, qual.index) + blank(qual.index, qualTo) + code.slice(qualTo) : code.slice(listEnd));
-  const buried = outside.replace(/'[^']*'/g, "''").match(/([A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*\)\s*over\s*\(/i);
+  const buried = blankStrings(outside).match(/([A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*\)\s*over\s*\(/i);
   if (buried && buried[1].toLowerCase() !== "row_number") {
     throw new Error(explain(`A window function only works in the outermost select list.`, {
       Received: buried[0].trim(),
@@ -1879,7 +1970,7 @@ export const rewriteWindows = (code) => {
     // operands are consumed by the same expression, and computing it after the
     // engine has returned would need them as columns nobody asked for. Only
     // row_number() survives being left to AlaSQL, so name the rest.
-    const stray = code.slice(a, b).replace(/'[^']*'/g, "''").match(
+    const stray = blankStrings(code.slice(a, b)).match(
       /([A-Za-z_][A-Za-z0-9_]*)\s*\([^()]*\)\s*over\s*\(/i,
     );
     if (stray && stray[1].toLowerCase() !== "row_number") {
@@ -2079,28 +2170,16 @@ const frameBounds = (frame, pos, peer, size) => {
   return [Math.max(0, lo), Math.min(size - 1, hi)];
 };
 
-const winValue = (w, rows, ord, pos) => {
+// `peers` is the run of rows with the same order-by value, and `dense` its place among those runs. With no order by
+// every row in the partition is a peer, which is what makes rank() all 1s. `seen` lives as long as the partition.
+const winValue = (w, rows, ord, pos, { first, last, dense }, seen) => {
   const size = ord.length;
   const at = (p) => rows[ord[p]];
   const arg = (p) => (w.hidden.args.length ? at(p)[w.hidden.args[0]] : null);
-  const sameOrder = (a, b) => w.hidden.order.every((k) => winCompare(at(a)[k], at(b)[k]) === 0);
-
-  // Peer group: the run of rows with the same order-by value. With no order by
-  // every row in the partition is a peer, which is what makes rank() all 1s.
-  let first = pos, last = pos;
-  if (!w.order.length) [first, last] = [0, size - 1];
-  else {
-    while (first > 0 && sameOrder(first - 1, pos)) first--;
-    while (last < size - 1 && sameOrder(last + 1, pos)) last++;
-  }
 
   if (w.fn === "row_number") return pos + 1;
   if (w.fn === "rank") return first + 1;
-  if (w.fn === "dense_rank") {
-    let n = 1;
-    for (let i = 1; i <= first; i++) if (!sameOrder(i, i - 1)) n++;
-    return n;
-  }
+  if (w.fn === "dense_rank") return dense;
   if (w.fn === "percent_rank") return size === 1 ? 0 : first / (size - 1);
   if (w.fn === "cume_dist") return (last + 1) / size;
   if (w.fn === "ntile") {
@@ -2142,13 +2221,21 @@ const winValue = (w, rows, ord, pos) => {
   }
 
   const [lo, hi] = frameBounds(w.frame, pos, { first, last }, size);
+  // Peers, and every row of an unordered window, share one frame.
+  if (seen.lo !== lo || seen.hi !== hi) Object.assign(seen, { lo, hi, value: frameValue(w, arg, lo, hi, seen.prefix) });
+  return seen.value;
+};
+
+// `prefix[p]` is what sum, avg, count, min and max hold after rows 0 to p, so a running frame reads each row once. It
+// grows only to the frame's end: a cell that no frame covers is never read, and so never refused.
+// TODO: A window whose frame is long and does not start at the first row, or a running stddev or ignore-nulls scan, takes one pass instead of a pass per row.
+// 1. Keep the answers identical, float sums included: a sliding sum that subtracts the row it leaves rounds differently.
+// 2. min and max take a monotonic queue, count a difference of two prefixes, ignore nulls the index of the last filled row.
+// 3. Bound the cells that a sum, avg or stddev over the other frames reads, and refuse past it with the counter.
+const frameValue = (w, arg, lo, hi, prefix) => {
+  const missing = (v) => v === null || v === undefined;
   if (hi < lo) return w.fn === "count" ? 0 : null;
-  if (w.fn === "count") {
-    if (w.star) return hi - lo + 1;
-    let n = 0;
-    for (let p = lo; p <= hi; p++) if (arg(p) !== null && arg(p) !== undefined) n++;
-    return n;
-  }
+  if (w.fn === "count" && w.star) return hi - lo + 1;
   if (["first_value", "last_value", "nth_value"].includes(w.fn)) {
     const n = w.fn === "nth_value" ? (w.counted.length ? w.counted[0] : 1) : 1;
     const step = w.fn === "last_value" ? -1 : 1;
@@ -2159,26 +2246,31 @@ const winValue = (w, rows, ord, pos) => {
     }
     return null;
   }
-  if (w.fn === "min" || w.fn === "max") {
-    let best;
-    for (let p = lo; p <= hi; p++) {
-      const v = arg(p);
-      if (v === null || v === undefined) continue;
-      const keep = w.fn === "min" ? winCompare(v, best) < 0 : winCompare(v, best) > 0;
-      if (best === undefined || keep) best = v;
+  if (["sum", "avg", "count", "min", "max"].includes(w.fn)) {
+    const add = ({ n, held }, p) => {
+      const v = w.fn === "sum" || w.fn === "avg" ? winNum(w.fn, arg(p)) : arg(p);
+      if (missing(v)) return { n, held };
+      if (w.fn === "count") return { n: n + 1, held };
+      if (w.fn === "sum" || w.fn === "avg") return { n: n + 1, held: held + v };
+      const keep = n === 0 || (w.fn === "min" ? winCompare(v, held) < 0 : winCompare(v, held) > 0);
+      return { n: n + 1, held: keep ? v : held };
+    };
+    let state = { n: 0, held: 0 };
+    if (lo > 0) { for (let p = lo; p <= hi; p++) state = add(state, p); }
+    else {
+      for (let p = prefix.length; p <= hi; p++) prefix.push(add(prefix[p - 1] ?? state, p));
+      state = prefix[hi];
     }
-    return best ?? null;
+    if (w.fn === "count") return state.n;
+    return state.n === 0 ? null : w.fn === "avg" ? state.held / state.n : state.held;
   }
   const xs = [];
   for (let p = lo; p <= hi; p++) {
     const n = winNum(w.fn, arg(p));
     if (n !== null) xs.push(n);
   }
-  if (!xs.length) return null;
-  const total = xs.reduce((a, b) => a + b, 0);
-  if (w.fn === "sum") return total;
-  if (w.fn === "avg") return total / xs.length;
   if (xs.length < 2) return null;
+  const total = xs.reduce((a, b) => a + b, 0);
   const m = total / xs.length;
   return Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / (xs.length - 1));
 };
@@ -2200,7 +2292,13 @@ export const applyWindows = ({ columns, data }, { windows, qualify, limit, offse
         }
         return a - b;
       });
-      for (let pos = 0; pos < ord.length; pos++) data[ord[pos]][w.alias] = winValue(w, data, ord, pos);
+      const seen = { prefix: [] };
+      for (let first = 0, dense = 1, last; first < ord.length; first = last + 1, dense++) {
+        const tied = (pos) => w.hidden.order.every((k) => winCompare(data[ord[first]][k], data[ord[pos]][k]) === 0);
+        for (last = first; last + 1 < ord.length && tied(last + 1);) last++;
+        for (let pos = first; pos <= last; pos++)
+          data[ord[pos]][w.alias] = winValue(w, data, ord, pos, { first, last, dense }, seen);
+      }
     }
   }
   for (const row of data) for (const key of Object.keys(row)) if (HIDDEN.test(key)) delete row[key];
@@ -2212,7 +2310,7 @@ export const applyWindows = ({ columns, data }, { windows, qualify, limit, offse
     // AlaSQL reads an unknown column as undefined, so `qualify nope = 1` is
     // false for every row and the answer is an empty sheet rather than an error.
     const known = new Set([...columns.map((col) => col.columnid), ...windows.map((w) => w.alias)]);
-    const text = qualify.replace(/'[^']*'/g, "''");
+    const text = blankStrings(qualify);
     for (const m of text.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
       const word = m[0];
       const before = text[m.index - 1], after = text.slice(m.index + word.length);
@@ -2549,7 +2647,7 @@ const clauseGroups = (text, hops = 0) => {
 // operand of a `case x when y` form. Nested cases are told apart by a stack over the code with its string
 // literals blanked.
 const caseParts = (code) => {
-  const flat = code.replace(/'(?:[^']|'')*'/g, (m) => " ".repeat(m.length));
+  const flat = blankStrings(code);
   const stack = [];
   const done = [];
   for (let m, re = /\b(case|when|then|else|end)\b/gi; (m = re.exec(flat));) {
@@ -2573,7 +2671,7 @@ const caseParts = (code) => {
   return done;
 };
 
-export const rejectMixedCurrency = (code, colsOf) => {
+const rejectMixedCurrency = (code, colsOf) => {
   const held = new Map();
   for (const [id, cols] of Object.entries(colsOf ?? {})) {
     for (const col of cols) {
@@ -2633,7 +2731,7 @@ export const rejectMixedCurrency = (code, colsOf) => {
 // once you name it in the select list — so it never reaches the engine either.
 // Both run before the window pass, on SQL that scanRefs has already rewritten.
 
-export const checkPivot = (code) => {
+const checkPivot = (code) => {
   const m = code.match(/\bpivot\s*\([\s\S]*?\bin\s*\(([^()]*)\)/i);
   if (!m || !m[1].includes("'")) return;
   throw new Error(explain(`A pivot in-list takes column names, not quoted text.`, {
@@ -2645,7 +2743,7 @@ export const checkPivot = (code) => {
 };
 
 export const rewriteUnpivot = (code, columnsOf) => {
-  if (!/\bunpivot\b/i.test(code.replace(/'[^']*'/g, "''"))) return code;
+  if (!/\bunpivot\b/i.test(blankStrings(code))) return code;
   const depth = topLevel(code);
   const re = /SHEET\('([^']+)'\)\s*(?:as\s+)?([A-Za-z_][A-Za-z0-9_]*\s+)?unpivot\s*\(/gi;
   const edits = [];
@@ -2754,7 +2852,7 @@ export const MAX_EXTREMES = 100;
 // name reaches alasql.fn.convert instead.
 // REVIEW: Every `convert(` outside a string is ours, so AlaSQL's CONVERT(expr, type) cast is unreachable. Alternative:
 // rewrite only four-argument calls. It costs an argument counter in this text pass, for a cast no sheet uses.
-export const rewriteConvert = (code) => {
+const rewriteConvert = (code) => {
   const depth = topLevel(code);
   return code.replace(
     /\bconvert(\s*)\(/gi,
@@ -4223,27 +4321,9 @@ export const register = (alasql) => {
   // "how far apart are these two rows" is the only thing anyone wants it for, so
   // this is one function rather than six primitives to compose wrongly.
   fn.haversine_km = (lat1, lon1, lat2, lon2) => {
-    const rad = [lat1, lon1, lat2, lon2].map((v, i) => {
-      const n = absent(v) ? null : typeof v === "string" ? Number(v) : v;
-      if (typeof n !== "number" || !Number.isFinite(n)) {
-        throw fail(
-          `haversine_km() argument ${i + 1}`,
-          "a finite latitude or longitude in degrees",
-          show(v),
-          "drop the rows with no coordinates in a where clause",
-        );
-      }
-      const limit = i % 2 === 0 ? 90 : 180;
-      if (Math.abs(n) > limit) {
-        throw fail(
-          `haversine_km() argument ${i + 1}`,
-          `${i % 2 === 0 ? "a latitude" : "a longitude"} between -${limit} and ${limit}`,
-          show(v),
-          i % 2 === 0 ? "the arguments are (lat, lon, lat, lon); check the order" : "check the column's units",
-        );
-      }
-      return (n * Math.PI) / 180;
-    });
+    const rad = [lat1, lon1, lat2, lon2].map((v, i) =>
+      (degrees("haversine_km", i + 1, v, i % 2 ? "longitude" : "latitude") * Math.PI) / 180
+    );
     const [a1, o1, a2, o2] = rad;
     const h = Math.sin((a2 - a1) / 2) ** 2 + Math.cos(a1) * Math.cos(a2) * Math.sin((o2 - o1) / 2) ** 2;
     // 6371.0088 km is the IUGG mean Earth radius.
@@ -4420,8 +4500,10 @@ export const register = (alasql) => {
     let [from, to] = [truncate("day", date("business_days", a)), truncate("day", date("business_days", b))];
     const sign = from <= to ? 1 : -1;
     if (sign < 0) [from, to] = [to, from];
-    let n = 0;
-    for (let d = from; d < to; d = new Date(d.getTime() + DAY)) if (weekday(d)) n++;
+    // Any 7 days hold 5 weekdays, so only the remainder is walked.
+    const days = (to - from) / DAY, rest = days % 7;
+    let n = ((days - rest) / 7) * 5;
+    for (let i = 0; i < rest; i++) if (weekday(new Date(from.getTime() + i * DAY))) n++;
     return n * sign;
   };
 
@@ -4488,8 +4570,14 @@ export const register = (alasql) => {
     const [from, to] = [date("series", start), date("series", stop)];
     const res = [];
     for (let d = from; d <= to; d = shift("day", 1, d)) {
-      if (res.length > 100000)
-        throw fail("series()", "at most 100000 days", `${from.toISOString()}..${to.toISOString()}`, "narrow the range");
+      if (res.length >= SERIES_DAYS) {
+        throw fail(
+          "series()",
+          `at most ${SERIES_DAYS} days`,
+          `${from.toISOString()}..${to.toISOString()}`,
+          "narrow the range",
+        );
+      }
       res.push({ date: d.toISOString() });
     }
     return cb ? cb(res, idx, query) : res;

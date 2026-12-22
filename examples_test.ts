@@ -7,9 +7,7 @@
 // a query means the same thing in either place, so this replays every bundled
 // sheet through both and compares the answers row for row.
 //
-// This used to live in the browser test, which named a dozen sheets by hand and
-// needed Chrome to check them. Running the page's own engine in-process covers
-// all of them in a second. What it does not cover is the glue in
+// What this does not cover is the glue in
 // `src/index.html` — `runSql`, the ports, the render — which is why the pass
 // order below is kept deliberately identical to the one that file documents.
 import { assert, assertEquals, assertThrows } from "@std/assert";
@@ -50,7 +48,7 @@ type Engine = {
 };
 
 // Both engines are set up the way their own host sets them up: RECORDSET so the
-// column list comes back beside the rows (main.ts:160, src/index.html:530), then
+// column list comes back beside the rows then
 // register(), then a SHEET from-function reading the request-scoped params.
 const engines: [string, Engine][] = [["server", server as Engine], ["page", page as Engine]];
 for (const [, engine] of engines) {
@@ -220,6 +218,11 @@ const replay = (engine: Engine) => {
       for (const mark of doc.annotations ?? []) {
         assert(/^\d{4}-\d{2}-\d{2}/.test(mark.at), `${id} marks "${mark.at}", which is not a day`);
         assert(mark.label !== "", `${id} draws a mark on ${mark.at} with no label`);
+        const days = source.map((row) => String(row[doc.x]).slice(0, 10)).sort();
+        assert(
+          days[0] <= mark.at && mark.at <= days.at(-1)!,
+          `${id} marks ${mark.at}, off its own axis of ${days[0]} to ${days.at(-1)}`,
+        );
       }
       // The same SQL both engines build for a chart, so the drawn chart and the
       // exported CSV cannot disagree.
@@ -294,6 +297,176 @@ Deno.test("every bundled example runs, in both engines, with the same answer", (
       JSON.stringify(first.loaded[id]),
       `${id} answers differently in the page engine than on the server`,
     );
+  }
+
+  // A lookup by range answers one row only when no two ranges share a value.
+  const apart = (id: string, group: string, low: string, high: string, least: unknown, most: unknown) => {
+    const ranges = Map.groupBy(first.loaded[id], (row) => group && row[group]);
+    for (const [name, rows] of ranges) {
+      const spans = rows.map((row) => [row[low] ?? least, row[high] ?? most] as [string, string]);
+      spans.sort((a, b) => a[0] < b[0] ? -1 : 1);
+      for (const [i, [lo, hi]] of spans.entries()) {
+        assert(lo <= hi, `${id} ${name}: ${lo} to ${hi} runs backwards`);
+        assert(i === 0 || spans[i - 1][1] < lo, `${id} ${name}: ${spans[i - 1]} and ${[lo, hi]} overlap`);
+      }
+    }
+  };
+  apart("table:zip-ranges", "", "zip_low", "zip_high", "000", "999");
+  apart("table:hazard-scales", "scale", "low", "high", -Infinity, Infinity);
+  // The prefixes that sit inside another state's block.
+  const stateOf = (zip: string) =>
+    first.loaded["table:zip-ranges"].filter((r) => r.zip_low! <= zip && zip <= r.zip_high!).map((r) => r.state);
+  assertEquals(["201", "733", "055", "885", "008", "009"].map(stateOf).flat(), ["VA", "TX", "MA", "TX", "VI", "PR"]);
+  const states = first.loaded["query:state-crosswalk"].map((row) => row.code);
+  assertEquals(states.length, new Set(states).size, "query:state-crosswalk answers one row per state");
+});
+
+Deno.test("a comment, a string or a quoted name never hides the refs after it, in both engines", () => {
+  const loaded: Record<string, Row[]> = { "table:t": [{ x: 1 }], "table:a--b": [{ x: 1 }], "table:u": [{ x: 1 }] };
+  const colsOf = Object.fromEntries(Object.keys(loaded).map((id) => [id, [{ name: "x" }]]));
+  for (
+    const [code, ids, want] of [
+      ["select x -- don't\n from @table:t", ["table:t"], { x: 1 }],
+      ["select x -- don't\r from @table:t", ["table:t"], { x: 1 }],
+      ["select x /* it's\n \"one */ from @table:t", ["table:t"], { x: 1 }],
+      ["select x from @table:t -- not @table:u", ["table:t"], { x: 1 }],
+      ["select x /* not @table:u */ from @table:t", ["table:t"], { x: 1 }],
+      [`select "it's" as a, x from @table:t`, ["table:t"], { a: "it's", x: 1 }],
+      [`select "it's" as a, sum(x) over (order by x) as s from @table:t`, ["table:t"], { a: "it's", s: 1 }],
+      [`select 'it\\'s' as a, x from @table:t`, ["table:t"], { a: "it's", x: 1 }],
+      ["select 'it''s @table:u' as a, x from @table:t", ["table:t"], { a: "it's @table:u", x: 1 }],
+      [`select "@table:u" as a, x from @table:t`, ["table:t"], { a: "@table:u", x: 1 }],
+      ["select '-- /* ' as a, x from @table:t", ["table:t"], { a: "-- /* ", x: 1 }],
+      [`select 1 as [5"], x from @table:t`, ["table:t"], { '5"': 1, x: 1 }],
+      ["select 1 as [a--b], x from @table:t", ["table:t"], { "a--b": 1, x: 1 }],
+      ['select 1 as `5"`, x from @table:t', ["table:t"], { '5"': 1, x: 1 }],
+      // An id may hold two dashes, and they start no comment.
+      ["select a.x from @table:a--b a join @table:u u on u.x = a.x", ["table:a--b", "table:u"], { x: 1 }],
+      // An array is code between brackets, so a string in it hides nothing after it.
+      [`select ARRAY["it's", 'b]'] as a, x from @table:t`, ["table:t"], { a: ["it's", "b]"], x: 1 }],
+      ["select ARRAY[@table:u.x] as a, x from @table:t", ["table:u", "table:t"], { a: [1], x: 1 }],
+      ["select 5 - -1 as a, 6 / 2 * x as b from @table:t", ["table:t"], { a: 6, b: 3 }],
+    ] as [string, string[], Row][]
+  ) {
+    const scanned = scanRefs(code);
+    assertEquals(scanned.ids, ids, `the refs of ${code}`);
+    for (const [name, engine] of engines) {
+      serveSheets(engine);
+      const plan = planQuery(scanned.sql, scanned.cells, loaded, colsOf);
+      const out = applyWindows(engine(plan.sql, [loaded]), plan, (q: string, params: unknown[]) => engine(q, params));
+      assertEquals(out.data, [want], `${name}: ${code}`);
+    }
+  }
+  // What the engine cannot read as a comment or a name is code, and its refs are named.
+  for (const code of ["select x /* from @table:t", "select [x from @table:t", "select `x from @table:t"])
+    assertEquals(scanRefs(code).ids, ["table:t"], code);
+});
+
+Deno.test("series() is charged to the join it sits in, before the engine runs", () => {
+  const long = "series('2000-01-01','2200-01-01')";
+  const loaded: Record<string, Row[]> = { "table:t": Array.from({ length: 200 }, (_, x) => ({ x })) };
+  const plan = (code: string) => {
+    const { sql, cells } = scanRefs(code);
+    return planQuery(sql, cells, loaded, { "table:t": [{ name: "x" }] });
+  };
+  const days = (Date.UTC(2200, 0, 1) - Date.UTC(2000, 0, 1)) / 86400000 + 1;
+  const said = assertThrows(() => plan(`select count(*) as n from ${long} a, ${long} b`), Error).message;
+  for (
+    const part of [
+      `${days ** 2} pairs to walk: ${long} (${days}) × ${long} (${days})`,
+      `${MAX_JOIN_ROWS} pairs`,
+      "the sheets and series() joined in this query",
+      "Fix",
+    ]
+  ) { assert(said.includes(part), said); }
+  // Ends the guard cannot read are charged as the longest series() there is.
+  for (
+    const spelled of [
+      "series('2000-01-01','2200-01-01'||'')",
+      "series('2000-01-01', now() || '')",
+      "series('2000-01-01', date_add('day', 1 + 1, now()))",
+      "series('2000-01-01', date_add('day', 1, date_trunc('month', now())))",
+      "series('2000-01-01', date_add('day', 1, 'Jan 1, 2200'))",
+      // AlaSQL's own function of that name, which takes other arguments.
+      "series('2000-01-01', DATE_ADD('2000-01-01', 9000000000000, now()))",
+      "[series](1, 6311433600000)",
+      "`series`(1, 6311433600000)",
+      "series /* ' */ (1, 6311433600000)",
+    ]
+  ) {
+    const from = `${spelled} a, ${spelled} b`;
+    for (const code of [`select count(*) as n from ${from}`, `select "it's" as s, count(*) as n from ${from}`])
+      assert(assertThrows(() => plan(code), Error, "joins more rows").message.includes("(100000)"), code);
+  }
+  assertThrows(() => plan(`select count(*) as n from @table:t t, ${long} a`), Error, "@table:t (200) × series(");
+  plan("select count(*) as n from @table:t t, series('2026-01-01','2026-12-31') a");
+  plan(`select count(*) as n from @table:t t, @table:t u, (select count(*) as k from ${long} a) m`);
+  // A calendar up to today is charged the days it walks, however its ends spell today.
+  for (
+    const [from, to] of [
+      ...["now()", "NOW ( )", "[now]()", "`now`()", "getdate()", "curdate()", "CURRENT_DATE", "current_timestamp"]
+        .map((now) => ["'2026-01-01'", now]),
+      ["'2026-01-01'", "date_trunc('month', now())"],
+      ["date_trunc('YEAR', '2026-05-05')", "[date_add]('day', +7, now())"],
+      ["date_add('month', -12, now())", "now()"],
+      ['date_add("week", - 1.5, "2026-03-01")', "date_add('month', 1, '2026-01-31')"],
+    ]
+  ) {
+    const code = `select count(*) as n from @table:t t, series(${from}, ${to}) a`;
+    const walks = engines.map(([, engine]) => {
+      serveSheets(engine);
+      return engine(plan(code).sql, [loaded]).data[0].n as number;
+    });
+    assert(walks[0] > 0 && walks[0] % 200 === 0 && walks[0] === walks[1], `${code} walked ${walks}`);
+    // The same series against itself until it is over the cap says what it was charged, which is what it walked.
+    const many = Array.from({ length: 12 }, (_, i) => `series(${from}, ${to}) a${i}`).join(", ");
+    const charged = Number(
+      assertThrows(() => plan(`select count(*) as n from ${many}`), Error).message.match(/ \((\d+)\)/)![1],
+    );
+    assert(Math.abs(charged - walks[0] / 200) <= 1, `${code} walked ${walks[0] / 200} days, charged ${charged}`);
+  }
+  for (const end of ["now()", "date_add('year', 1, now())", "date_trunc('month', now())"]) {
+    const said = assertThrows(
+      () => plan(`select count(*) as n from @table:t t, series('1800-01-01', ${end}) a`),
+      Error,
+    );
+    assert(said.message.includes("joins more rows") && !said.message.includes("(100000)"), said.message);
+  }
+  plan("select 'series(1, 2) a, series(1, 2) b' as s, x from @table:t where x = 'series(1, 2)'");
+});
+
+Deno.test("a window reads its rows in proportion to them, ties and running frames included", () => {
+  const n = 2000;
+  const { windows, ...plan } = planQuery(
+    `select row_number() over (order by k) as a, dense_rank() over (order by x) as b, ntile(4) over (order by k) as c,
+            sum(x) over (order by x) as d, avg(x) over (order by x) as e, count(x) over (order by x) as f,
+            min(x) over (order by x) as g, max(x) over (order by x) as h, stddev(x) over (order by k) as i,
+            max(x) over () as j
+     from SHEET('table:t')`,
+    [],
+    {},
+    {},
+  );
+  type Lifted = {
+    hidden: { args: string[]; order: string[] };
+    alias: string;
+    args: string[];
+    order: { expr: string }[];
+  };
+  for (const w of windows as Lifted[]) {
+    let reads = 0;
+    const source = Array.from({ length: n }, (_, x) => ({ x, k: 1 }) as Record<string, number>);
+    const data = source.map((row) => {
+      const cell = (expr: string) => ({ get: () => (reads++, row[expr]), enumerable: true, configurable: true });
+      return Object.defineProperties({}, {
+        ...Object.fromEntries(w.args.map((expr, i) => [w.hidden.args[i], cell(expr)])),
+        ...Object.fromEntries(w.order.map(({ expr }, i) => [w.hidden.order[i], cell(expr)])),
+      }) as Row;
+    });
+    applyWindows({ columns: [], data }, { ...plan, windows: [w] }, () => []);
+    assert(reads < 100 * n, `${w.alias} read ${reads} cells over ${n} rows`);
+    const last = { a: n, b: n, c: 4, d: n * (n - 1) / 2, e: (n - 1) / 2, f: n, g: 0, h: n - 1, j: n - 1 }[w.alias];
+    if (last !== undefined) assertEquals(data[n - 1][w.alias], last, w.alias);
   }
 });
 
@@ -735,6 +908,29 @@ Deno.test("the page engine still needs min_text(), and still has the UDFs", () =
       lo: "a",
       hi: "c",
     }, `${name}: src/sql.mjs should be registered on this engine`);
+    // A month, a quarter or a year later is the same day, or the last one the month has.
+    const later = engine(
+      `select date_add('month', 1, '2026-01-31T09:30:00Z') m, date_add('month', -1, '2024-03-31') b,
+              date_add('quarter', 1, '2026-11-30') q, date_add('year', 1, '2028-02-29') y,
+              date_add('month', 1, '2026-02-28') k`,
+    ).data[0];
+    assertEquals(later, {
+      m: "2026-02-28T09:30:00.000Z",
+      b: "2024-02-29T00:00:00.000Z",
+      q: "2027-02-28T00:00:00.000Z",
+      y: "2029-02-28T00:00:00.000Z",
+      k: "2026-03-28T00:00:00.000Z",
+    }, `${name}: date_add() runs past the end of a short month`);
+    // Every weekday to every weekday, up to three weeks apart, against a walk of the days between.
+    const day = (n: number) => new Date(Date.UTC(2026, 7, 10 + n));
+    for (let from = 0; from < 7; from++) {
+      for (let days = 0; days <= 21; days++) {
+        const walked = Array.from({ length: days }, (_, i) => day(from + i).getUTCDay()).filter((d) => d % 6 !== 0);
+        const [a, b] = [day(from).toISOString(), day(from + days).toISOString()];
+        assertEquals(engine.fn.business_days(a, b), walked.length, `${name}: business_days from ${a} to ${b}`);
+        assertEquals(engine.fn.business_days(b, a), -walked.length || 0, `${name}: business_days from ${b} to ${a}`);
+      }
+    }
   }
   // A logistic fit is an iteration with no closed form, and no bundled example
   // runs one, so the two engines are held to the same answer here instead: the

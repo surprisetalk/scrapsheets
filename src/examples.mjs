@@ -14,7 +14,7 @@ export const Table = (cols, ...rows) => ({
   data: [cols, ...rows],
 });
 
-export const QuerySql = (cols, code, ...examples) => ({
+const QuerySql = (cols, code) => ({
   type: "query",
   data: [
     {
@@ -22,7 +22,6 @@ export const QuerySql = (cols, code, ...examples) => ({
       code,
       cols,
       args: {},
-      examples,
     },
   ],
 });
@@ -1535,8 +1534,8 @@ const httpStatus = Table(
   [511, "Network Authentication Required", "server error", "RFC 6585", false],
 );
 
-// Six hazard scales in one long table, so a query can bucket a wind speed, a
-// magnitude or an air quality index without a case statement per scale. `max` is
+// Hazard scales in one long table, so a query can bucket a wind speed, a
+// magnitude or an air quality index without a case statement per scale. `high` is
 // null where the top band is open-ended, which is why it must not be a blank: a
 // blank reads as zero in a comparison.
 const hazardScales = Table(
@@ -1552,7 +1551,7 @@ const hazardScales = Table(
   ["enhanced-fujita", "EF3", "Severe damage", 136, 165, "mph 3-second gust"],
   ["enhanced-fujita", "EF4", "Devastating damage", 166, 200, "mph 3-second gust"],
   ["enhanced-fujita", "EF5", "Incredible damage", 201, null, "mph 3-second gust"],
-  ["beaufort", "0", "Calm", 0, 1, "knots"],
+  ["beaufort", "0", "Calm", 0, 0, "knots"],
   ["beaufort", "1", "Light air", 1, 3, "knots"],
   ["beaufort", "2", "Light breeze", 4, 6, "knots"],
   ["beaufort", "3", "Gentle breeze", 7, 10, "knots"],
@@ -1565,7 +1564,7 @@ const hazardScales = Table(
   ["beaufort", "10", "Storm", 48, 55, "knots"],
   ["beaufort", "11", "Violent storm", 56, 63, "knots"],
   ["beaufort", "12", "Hurricane force", 64, null, "knots"],
-  ["moment-magnitude", "micro", "Micro", null, 3, "Mw"],
+  ["moment-magnitude", "micro", "Micro", null, 2.9, "Mw"],
   ["moment-magnitude", "minor", "Minor", 3, 3.9, "Mw"],
   ["moment-magnitude", "light", "Light", 4, 4.9, "Mw"],
   ["moment-magnitude", "moderate", "Moderate", 5, 5.9, "Mw"],
@@ -3292,7 +3291,7 @@ const QUERIES = {
     system: true,
     doc: QuerySql(
       { fema_region: "int", epa_region: "int" },
-      "select s.name, s.code, s.fips, s.region, s.division, z.zip_low, z.zip_high, f.region as fema_region, e.region as epa_region from @table:us-states s join @table:zip-ranges z on z.state = s.code join @table:fema-regions f on ' ' + f.states + ' ' like '% ' + s.code + ' %' join @table:epa-regions e on ' ' + e.states + ' ' like '% ' + s.code + ' %' order by s.name",
+      "select s.name, s.code, s.fips, s.region, s.division, f.region as fema_region, e.region as epa_region from @table:us-states s join @table:fema-regions f on ' ' + f.states + ' ' like '% ' + s.code + ' %' join @table:epa-regions e on ' ' + e.states + ' ' like '% ' + s.code + ' %' order by s.name",
     ),
   },
   // The NAICS tree, one level down. Manufacturing, retail and transportation
@@ -4150,7 +4149,7 @@ const QUERIES = {
   // The one bundled chart with a second scale, and the shape a second scale is
   // for: a ratio in the units it is quoted in, and its z-score -- a number
   // between -3 and 3 -- against an axis of its own. On one scale the z-score is
-  // a flat line along the bottom. The days it marks are the two the desk cares
+  // a flat line along the bottom. The day it marks is one the desk cares
   // about, which is also what an annotation is for: a moment that is not in the
   // data, said on the axis the data is drawn against.
   "chart:pair-ratio-z": {
@@ -4166,7 +4165,7 @@ const QUERIES = {
           x: "day",
           y: "ratio",
           y2: "z",
-          annotations: [{ at: "2026-02-02", label: "earnings" }],
+          annotations: [{ at: "2026-07-24", label: "earnings" }],
         },
       ],
     },
@@ -4586,7 +4585,8 @@ const zipRanges = Table(
   ["CO", "800", "816"],
   ["CT", "060", "069"],
   ["DE", "197", "199"],
-  ["DC", "200", "205"],
+  ["DC", "200", "200"],
+  ["DC", "202", "205"],
   ["FL", "320", "349"],
   ["GA", "300", "319"],
   ["HI", "967", "968"],
@@ -4600,6 +4600,7 @@ const zipRanges = Table(
   ["ME", "039", "049"],
   ["MD", "206", "219"],
   ["MA", "010", "027"],
+  ["MA", "055", "055"],
   ["MI", "480", "499"],
   ["MN", "550", "567"],
   ["MS", "386", "397"],
@@ -4614,22 +4615,28 @@ const zipRanges = Table(
   ["NC", "270", "289"],
   ["ND", "580", "588"],
   ["OH", "430", "459"],
-  ["OK", "730", "749"],
+  ["OK", "730", "732"],
+  ["OK", "734", "749"],
   ["OR", "970", "979"],
   ["PA", "150", "196"],
   ["RI", "028", "029"],
   ["SC", "290", "299"],
   ["SD", "570", "577"],
   ["TN", "370", "385"],
+  ["TX", "733", "733"],
   ["TX", "750", "799"],
+  ["TX", "885", "885"],
   ["UT", "840", "847"],
-  ["VT", "050", "059"],
+  ["VT", "050", "054"],
+  ["VT", "056", "059"],
+  ["VA", "201", "201"],
   ["VA", "220", "246"],
   ["WA", "980", "994"],
   ["WV", "247", "268"],
   ["WI", "530", "549"],
   ["WY", "820", "831"],
-  ["PR", "006", "009"],
+  ["PR", "006", "007"],
+  ["PR", "009", "009"],
   ["VI", "008", "008"],
   ["GU", "969", "969"],
 );

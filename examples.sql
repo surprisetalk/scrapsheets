@@ -191,7 +191,6 @@ from jsonb_to_recordset(replace($$[
     "subreddit": "text",
     "subs": "int",
     "title": "text",
-    "selftext": "text",
     "author": "text",
     "is_self": "bool",
     "spoiler": "bool",
@@ -216,7 +215,6 @@ from jsonb_to_recordset(replace($$[
     "subreddit": "text",
     "subs": "int",
     "title": "text",
-    "selftext": "text",
     "author": "text",
     "is_self": "bool",
     "spoiler": "bool",
@@ -232,7 +230,6 @@ from jsonb_to_recordset(replace($$[
 {
   "name": "manifold search",
   "cols": {
-    "creatorAvatarUrl": "image",
     "url": "link",
     "question": "text",
     "creatorUsername": "text",
@@ -253,7 +250,6 @@ from jsonb_to_recordset(replace($$[
 {
   "name": "manifold trending", 
   "cols": {
-    "creatorAvatarUrl": "image",
     "url": "link",
     "question": "text",
     "creatorUsername": "text",

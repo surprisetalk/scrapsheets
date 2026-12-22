@@ -33,18 +33,6 @@
     "useBraces": "preferNone",
     "singleBodyPosition": "maintain"
   },
-  "test": {
-    "permissions": {
-      "env": true,
-      "read": true,
-      "write": true,
-      "net": [
-        "127.0.0.1"
-      ],
-      "run": true,
-      "sys": true
-    }
-  },
   "imports": {
     "esbuild": "npm:esbuild@^0.25.10",
     "fast-xml-parser": "npm:fast-xml-parser@^5.12.0",
