@@ -335,6 +335,13 @@ Deno.test({
     assert(drawn(), `the rows survive closing settings: ${page.text().slice(-200)}`);
     assertEquals(codex().length, before, "and neither url change reads the database again");
 
+    // A search reads the rows already here, and only a query runs again for one.
+    const search = () => page.all("input[placeholder=search]")[0];
+    await page.type_(search(), "A-1");
+    assert(drawn(), `a search keeps the preview's rows: ${page.text().slice(-200)}`);
+    await page.type_(search(), "");
+    assertEquals(codex().length, before, "and asks the database nothing");
+
     // A refused filter reaches the banner, and the pick and its rows stay.
     await page.click(page.all("button").find((b) => b.textContent === "add filter"));
     await page.type_(page.all('input[aria-label="filter value"]')[0], "A.1 é");

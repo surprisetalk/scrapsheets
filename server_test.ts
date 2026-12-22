@@ -3908,14 +3908,10 @@ Deno.test(async function allTests(t) {
         headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}`, ...init.headers }),
       });
 
-    // Requests, whatever address they come from. The account's bucket is
-    // emptied right before the request that must be refused and not before the
-    // pair: it refills at RATE_LIMIT_REFILL_RATE, so a first request that took
-    // longer than one token is worth handed the second one a token nobody
-    // granted, and this step failed on a loaded machine and passed on an idle
-    // one.
+    // Requests, whatever address they come from. The emptied bucket was last
+    // refilled a minute from now, so no wait on a loaded machine earns a token.
     assert((await raw(`/library`)).ok);
-    accountBuckets.set(usr_id, { tokens: 0, lastRefill: Date.now() });
+    accountBuckets.set(usr_id, { tokens: 0, lastRefill: Date.now() + 60_000 });
     const flooded = await raw(`/library`, { headers: { "x-forwarded-for": "203.0.113.9" } });
     assertEquals(flooded.status, 429, "the account's bucket, not the address's, refuses");
     assert((await flooded.text()).includes("account"), "and says so");

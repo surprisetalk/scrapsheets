@@ -244,8 +244,21 @@ compareBySort keys ( _, r1 ) ( _, r2 ) =
                 ( v1, v2 ) =
                     ( cellText key r1, cellText key r2 )
 
+                -- Blanks, then numbers, then text. Comparing a number with text as
+                -- text is a cycle: 9 < 10 < "1a" < 9.
+                rank v =
+                    case ( v, String.toFloat v ) of
+                        ( "", _ ) ->
+                            ( 0, 0, "" )
+
+                        ( _, Just n ) ->
+                            ( 1, n, "" )
+
+                        ( _, Nothing ) ->
+                            ( 2, 0, v )
+
                 base =
-                    Maybe.map2 compare (String.toFloat v1) (String.toFloat v2) |> Maybe.withDefault (compare v1 v2)
+                    compare (rank v1) (rank v2)
 
                 first =
                     case ( order, base ) of
@@ -369,41 +382,50 @@ parseTsv clipText =
 
 parseCsv : String -> ClipboardData
 parseCsv clipText =
-    clipText
-        |> String.lines
-        |> List.filter (not << String.isEmpty)
-        |> List.map parseCsvRow
+    parseCsvHelper clipText "" False [] []
 
 
-parseCsvRow : String -> List String
-parseCsvRow row =
-    parseCsvRowHelper row "" False []
-
-
-parseCsvRowHelper : String -> String -> Bool -> List String -> List String
-parseCsvRowHelper remaining current inQuotes acc =
+parseCsvHelper : String -> String -> Bool -> List String -> List (List String) -> ClipboardData
+parseCsvHelper remaining current inQuotes row rows =
     case String.uncons remaining of
         Nothing ->
-            List.reverse (String.trim current :: acc)
+            List.reverse (closeCsvRow current row rows)
 
         Just ( char, rest ) ->
             if char == '"' then
                 if inQuotes then
                     case String.uncons rest of
-                        Just ( '"', restAfterQuote ) ->
-                            parseCsvRowHelper restAfterQuote (current ++ "\"") True acc
+                        Just ( '"', after ) ->
+                            parseCsvHelper after (current ++ "\"") True row rows
 
                         _ ->
-                            parseCsvRowHelper rest current False acc
+                            parseCsvHelper rest current False row rows
+
+                else if String.isEmpty (String.trim current) then
+                    -- The space is trimmed off with the cell. It keeps a line
+                    -- that is only `""` a row, where an empty line is none.
+                    parseCsvHelper rest " " True row rows
 
                 else
-                    parseCsvRowHelper rest current True acc
+                    -- A quote opens a field only at its start: `6" bolt` is text.
+                    parseCsvHelper rest (current ++ "\"") False row rows
 
             else if char == ',' && not inQuotes then
-                parseCsvRowHelper rest "" False (String.trim current :: acc)
+                parseCsvHelper rest "" False (String.trim current :: row) rows
+
+            else if char == '\n' && not inQuotes then
+                parseCsvHelper rest "" False [] (closeCsvRow current row rows)
+
+            else if char == '\u{000D}' && not inQuotes then
+                parseCsvHelper rest current False row rows
 
             else
-                parseCsvRowHelper rest (current ++ String.fromChar char) inQuotes acc
+                parseCsvHelper rest (current ++ String.fromChar char) inQuotes row rows
+
+
+closeCsvRow : String -> List String -> List (List String) -> List (List String)
+closeCsvRow current row rows =
+    iif (List.isEmpty row && String.isEmpty current) rows (List.reverse (String.trim current :: row) :: rows)
 
 
 parseJson : String -> Result String ClipboardData
@@ -416,24 +438,11 @@ parseJson jsonText =
             D.list (D.dict stringOrValue)
                 |> D.map
                     (\objs ->
-                        case objs of
-                            [] ->
-                                []
-
-                            first :: _ ->
-                                let
-                                    keys =
-                                        first
-                                            |> Dict.keys
-                                            |> List.sort
-                                in
-                                List.map
-                                    (\obj ->
-                                        List.map
-                                            (\k -> Dict.get k obj |> Maybe.withDefault "")
-                                            keys
-                                    )
-                                    objs
+                        let
+                            keys =
+                                objs |> List.concatMap Dict.keys |> Set.fromList |> Set.toList
+                        in
+                        List.map (\obj -> List.map (\k -> Dict.get k obj |> Maybe.withDefault "") keys) objs
                     )
 
         stringOrValue =
@@ -475,11 +484,6 @@ serializeToTsv rows =
 ---- HELPERS ------------------------------------------------------------------
 
 
-flip : (a -> b -> c) -> (b -> a -> c)
-flip f a b =
-    f b a
-
-
 iif : Bool -> a -> a -> a
 iif c a b =
     if c then
@@ -489,14 +493,9 @@ iif c a b =
         b
 
 
-{-| Two decimal places, rounded rather than truncated. It floored, so `usd`
-rendered $1.999 as $1.99 and every total read a cent light. Still a float, so
-$1.005 is whatever the double nearest it is -- exact decimal money is its own
-job and is blocked on the engine compiling `sum` inline.
--}
 round2 : Float -> Float
-round2 =
-    (*) 100 >> round >> toFloat >> flip (/) 100
+round2 value =
+    toFloat (round (value * 100)) / 100
 
 
 {-| Whether a number is written as digits at all. JavaScript writes a magnitude
@@ -2301,7 +2300,6 @@ type alias Table =
 type alias Query_ =
     { lang : String
     , code : String
-    , args : Args
     , examples : List String
     , cols : D.Value
     }
@@ -2362,10 +2360,6 @@ noCheck =
 
 type alias Row =
     Dict String D.Value
-
-
-type alias Args =
-    Dict String Type
 
 
 type Type
@@ -2809,7 +2803,6 @@ boolean =
         [ D.bool
         , D.string |> D.map (\c -> String.toLower c == "true" || c == "t" || c == "1")
         , D.int |> D.map ((/=) 0)
-        , D.null False
         , D.succeed False
         ]
 
@@ -2956,11 +2949,9 @@ docDecoder =
                         D.field "data" <|
                             D.index 0 <|
                                 D.map Query
-                                    (D.map5 Query_
+                                    (D.map4 Query_
                                         (D.field "lang" D.string)
                                         (D.field "code" D.string)
-                                        -- TODO
-                                        (D.maybe (D.field "args" (D.succeed Dict.empty)) |> D.map (Maybe.withDefault Dict.empty))
                                         (D.maybe (D.field "examples" (D.list D.string)) |> D.map (Maybe.withDefault []))
                                         (D.maybe (D.field "cols" D.value) |> D.map (Maybe.withDefault (E.object [])))
                                     )
@@ -3081,7 +3072,6 @@ colDecoder =
         parseType : String -> Type
         parseType typeStr =
             if String.startsWith "enum:" typeStr then
-                -- Parse "enum:option1,option2,option3"
                 typeStr
                     |> String.dropLeft 5
                     |> String.split ","
@@ -3276,7 +3266,7 @@ editSeed col row =
             iif (blankCell col.key row) "" (cellText col.key row)
 
         _ ->
-            row |> Dict.get col.key |> Maybe.andThen (D.decodeValue string >> Result.toMaybe) |> Maybe.withDefault ""
+            cellText col.key row
 
 
 {-| Why a typed cell cannot be stored in this column, if it cannot: a pick
@@ -3449,7 +3439,7 @@ route url model =
     -- rather than threaded through the path parser that also carries ?q=.
     { baseModel
         | showSettings = showSettings
-        , embed = url.query |> Maybe.map (String.contains "embed") |> Maybe.withDefault False
+        , embed = url.query |> Maybe.map (String.split "&" >> List.any (\p -> p == "embed" || String.startsWith "embed=" p)) |> Maybe.withDefault False
     }
 
 
@@ -3774,28 +3764,33 @@ keyEventDecoder =
         (D.at [ "target", "tagName" ] D.string |> D.maybe |> D.map (Maybe.withDefault ""))
 
 
-{-| Cell editor keys. The global onKeyDown ignores INPUT/SELECT focus, so
-Enter/Tab/Escape are handled here, on the editor element itself.
+{-| The keys an input answers itself. The global onKeyDown ignores INPUT/SELECT
+focus, so Enter/Tab/Escape are handled here, on the element itself.
 -}
+onKeys : (String -> Bool -> Maybe Msg) -> H.Attribute Msg
+onKeys handle =
+    A.preventDefaultOn "keydown"
+        (D.map2 handle (D.field "key" D.string) (D.field "shiftKey" D.bool)
+            |> D.andThen (Maybe.map (\msg -> D.succeed ( msg, True )) >> Maybe.withDefault (D.fail "unhandled"))
+        )
+
+
 onEditorKeydown : H.Attribute Msg
 onEditorKeydown =
-    A.preventDefaultOn "keydown"
-        (D.map2 Tuple.pair (D.field "key" D.string) (D.field "shiftKey" D.bool)
-            |> D.andThen
-                (\( key, shift ) ->
-                    case key of
-                        "Enter" ->
-                            D.succeed ( EditCommitMove 0 1, True )
+    onKeys
+        (\key shift ->
+            case key of
+                "Enter" ->
+                    Just (EditCommitMove 0 1)
 
-                        "Tab" ->
-                            D.succeed ( EditCommitMove (iif shift -1 1) 0, True )
+                "Tab" ->
+                    Just (EditCommitMove (iif shift -1 1) 0)
 
-                        "Escape" ->
-                            D.succeed ( EditCancel, True )
+                "Escape" ->
+                    Just EditCancel
 
-                        _ ->
-                            D.fail "unhandled"
-                )
+                _ ->
+                    Nothing
         )
 
 
@@ -3804,65 +3799,45 @@ the model, because the same message runs a row that was clicked.
 -}
 onPaletteKeydown : Int -> H.Attribute Msg
 onPaletteKeydown selected =
-    A.preventDefaultOn "keydown"
-        (D.field "key" D.string
-            |> D.andThen
-                (\key ->
-                    case key of
-                        "Enter" ->
-                            D.succeed ( PaletteRun selected, True )
+    onKeys
+        (\key _ ->
+            case key of
+                "Enter" ->
+                    Just (PaletteRun selected)
 
-                        "ArrowDown" ->
-                            D.succeed ( PaletteNav 1, True )
+                "ArrowDown" ->
+                    Just (PaletteNav 1)
 
-                        "ArrowUp" ->
-                            D.succeed ( PaletteNav -1, True )
+                "ArrowUp" ->
+                    Just (PaletteNav -1)
 
-                        "Escape" ->
-                            D.succeed ( PaletteToggle False, True )
+                "Escape" ->
+                    Just (PaletteToggle False)
 
-                        _ ->
-                            D.fail "unhandled"
-                )
+                _ ->
+                    Nothing
         )
 
 
 onFindKeydown : H.Attribute Msg
 onFindKeydown =
-    A.preventDefaultOn "keydown"
-        (D.field "key" D.string
-            |> D.andThen
-                (\key ->
-                    case key of
-                        "Enter" ->
-                            D.succeed ( FindNext, True )
+    onKeys
+        (\key _ ->
+            case key of
+                "Enter" ->
+                    Just FindNext
 
-                        "Escape" ->
-                            D.succeed ( FindClose, True )
+                "Escape" ->
+                    Just FindClose
 
-                        _ ->
-                            D.fail "unhandled"
-                )
+                _ ->
+                    Nothing
         )
 
 
-{-| The library strip's tag and folder boxes. The global onKeyDown ignores
-INPUT focus, so Enter is handled here, on the box itself.
--}
 onEnter : Msg -> H.Attribute Msg
 onEnter msg =
-    A.preventDefaultOn "keydown"
-        (D.field "key" D.string
-            |> D.andThen
-                (\key ->
-                    case key of
-                        "Enter" ->
-                            D.succeed ( msg, True )
-
-                        _ ->
-                            D.fail "unhandled"
-                )
-        )
+    onKeys (\key _ -> iif (key == "Enter") (Just msg) Nothing)
 
 
 
@@ -4168,45 +4143,22 @@ update msg ({ sheet, auth } as model) =
             ( { model
                 | error = ""
                 , sheet =
-                    { id = data.id
-                    , select = Rect (xy -1 -1) (xy -1 -1)
-                    , hover = xy -1 -1
-                    , drag = False
-                    , write = Nothing
-                    , doc = doc
-                    , table = iif reopened sheet.table (Err "")
-                    , stats = Result.andThen computeStats doc
-                    , hidden = stored.hidden
-                    , pinned = stored.pinned
-                    , subtotal = Nothing
-                    , collapsed = Set.empty
-                    , sort = stored.sort
-                    , filters = stored.filters
-                    , filterOpen = Nothing
-                    , findReplace = Nothing
-                    , queryAutocomplete = Nothing
-                    , queryColumns = Dict.empty
-                    , undoStack = []
-                    , redoStack = []
-                    , netStatus = Nothing
-                    , preflight = Nothing
-                    , run = Nothing
-                    , lineage = data.data.doc |> D.decodeValue (D.field "forked_from" D.string) |> Result.toMaybe
-                    , promotable = isPromotable data.data.doc
-                    , widths = stored.widths
-                    , decimals = stored.decimals
-                    , formats = stored.formats
-                    , shades = stored.shades
-                    , splitOn = ""
-                    , near = ""
-                    , tag = ""
-                    , folder = ""
-                    , shareTo = ""
-                    , shareRole = "viewer"
-                    , shareNote = ""
-                    , resizing = Nothing
-                    , moving = Nothing
-                    , storedView = stored
+                    { emptySheet
+                        | id = data.id
+                        , doc = doc
+                        , table = iif reopened sheet.table (Err "")
+                        , stats = Result.andThen computeStats doc
+                        , hidden = stored.hidden
+                        , pinned = stored.pinned
+                        , sort = stored.sort
+                        , filters = stored.filters
+                        , lineage = data.data.doc |> D.decodeValue (D.field "forked_from" D.string) |> Result.toMaybe
+                        , promotable = isPromotable data.data.doc
+                        , widths = stored.widths
+                        , decimals = stored.decimals
+                        , formats = stored.formats
+                        , shades = stored.shades
+                        , storedView = stored
                     }
                 , codex =
                     case doc of
@@ -4218,9 +4170,14 @@ update msg ({ sheet, auth } as model) =
               }
             , case doc of
                 Ok Shop ->
-                    Http.get
-                        { url = model.api ++ "/shop?limit=" ++ String.fromInt shopLimit
+                    Http.request
+                        { method = "GET"
+                        , headers = []
+                        , url = model.api ++ "/shop?limit=" ++ String.fromInt shopLimit
+                        , body = Http.emptyBody
                         , expect = Http.expectJson ShopFetch shopDecoder
+                        , timeout = Just 10000
+                        , tracker = Nothing
                         }
 
                 Ok (Codex _) ->
@@ -4261,12 +4218,10 @@ update msg ({ sheet, auth } as model) =
             )
 
         DocNotify data ->
-            -- Handle document notifications (collaboration events, peer updates, etc.)
             if data.id /= model.sheet.id then
                 ( model, Cmd.none )
 
             else
-                -- Decode the notification and update model accordingly
                 let
                     notificationType =
                         data.data
@@ -4274,10 +4229,6 @@ update msg ({ sheet, auth } as model) =
                             |> Result.withDefault ""
                 in
                 case notificationType of
-                    "refresh" ->
-                        -- Request a fresh copy of the document
-                        ( model, changeId model.sheet.id )
-
                     "net-status" ->
                         ( { model
                             | sheet =
@@ -4290,15 +4241,6 @@ update msg ({ sheet, auth } as model) =
                           }
                         , Cmd.none
                         )
-
-                    "error" ->
-                        let
-                            errorMsg =
-                                data.data
-                                    |> D.decodeValue (D.field "message" D.string)
-                                    |> Result.withDefault "Unknown error"
-                        in
-                        ( { model | error = errorMsg }, Cmd.none )
 
                     other ->
                         ( { model | error = "Unknown notification type: " ++ other }, Cmd.none )
@@ -4545,11 +4487,9 @@ update msg ({ sheet, auth } as model) =
             ( { model | sheet = { sheet | near = closeness } }, Cmd.none )
 
         DocDelete id ->
-            -- Show confirmation instead of immediately deleting
             ( { model | deleteConfirm = Just id }, Cmd.none )
 
         DocDeleteConfirm id ->
-            -- Actually delete after confirmation
             ( { model | deleteConfirm = Nothing }, deleteDoc id )
 
         DocDeleteCancel ->
@@ -5026,7 +4966,34 @@ update msg ({ sheet, auth } as model) =
             advanceTutorial 2 ( model, newDoc <| E.object [ ( "type", E.string "query" ), ( "data", E.list identity [ E.object [ ( "lang", E.string "sql" ), ( "code", E.string "select 1" ) ] ] ) ] )
 
         ShopFetch x ->
-            ( { model | sheet = { sheet | table = Result.mapError (always "Something went wrong.") x } }, Cmd.none )
+            case sheet.doc of
+                Ok Shop ->
+                    let
+                        received err =
+                            case err of
+                                Http.BadUrl url ->
+                                    "a bad url: " ++ url
+
+                                Http.Timeout ->
+                                    "no answer within 10 s"
+
+                                Http.NetworkError ->
+                                    "a network error"
+
+                                Http.BadStatus status ->
+                                    "HTTP " ++ String.fromInt status
+
+                                Http.BadBody why ->
+                                    why
+
+                        refusal err =
+                            "Expected the shop's listings, received " ++ received err ++ ". Source: GET /shop. Fix: reload the page."
+                    in
+                    ( { model | sheet = { sheet | table = Result.mapError refusal x } }, Cmd.none )
+
+                -- The page left the shop before this answer landed.
+                _ ->
+                    ( model, Cmd.none )
 
         CsvImportFile file ->
             ( model
@@ -5079,7 +5046,16 @@ update msg ({ sheet, auth } as model) =
             ( { model | importing = Nothing }, Cmd.none )
 
         InputChange SheetSearch x ->
-            ( { model | search = x, sheet = { sheet | table = Err "" } }
+            ( { model
+                | search = x
+                , sheet =
+                    case sheet.doc of
+                        Ok (Query _) ->
+                            { sheet | table = Err "" }
+
+                        _ ->
+                            sheet
+              }
             , Cmd.batch
                 [ Nav.replaceUrl model.nav ("?q=" ++ Url.percentEncode x)
                 , case sheet.doc of
@@ -5117,30 +5093,10 @@ update msg ({ sheet, auth } as model) =
 
         InputChange QueryCode x ->
             iif (String.contains "@" x) (advanceTutorial 3) identity <|
-                ( model
-                , changeDoc
-                    { id = sheet.id
-                    , data =
-                        [ { action = "set"
-                          , path = [ E.int 0, E.string "code" ]
-                          , value = E.string x
-                          }
-                        ]
-                    }
-                )
+                ( model, setSetting sheet.id "code" x )
 
         InputChange NetUrl x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data =
-                    [ { action = "set"
-                      , path = [ E.int 0, E.string "url" ]
-                      , value = E.string x
-                      }
-                    ]
-                }
-            )
+            ( model, setSetting sheet.id "url" x )
 
         InputChange NetInterval x ->
             case String.toInt x of
@@ -5175,20 +5131,10 @@ update msg ({ sheet, auth } as model) =
             )
 
         InputChange NetCron x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "cron" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "cron" x )
 
         InputChange NetTimezone x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "timezone" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "timezone" x )
 
         InputChange NetBusinessDay x ->
             case ( String.toInt x, String.isEmpty x ) of
@@ -5212,20 +5158,10 @@ update msg ({ sheet, auth } as model) =
                     ( { model | error = "The business day must be a whole number, got: " ++ x }, Cmd.none )
 
         InputChange AlertCode x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "code" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "code" x )
 
         InputChange AlertTo x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "to" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "to" x )
 
         InputChange AlertDigest x ->
             ( model
@@ -5244,40 +5180,30 @@ update msg ({ sheet, auth } as model) =
             )
 
         InputChange AlertWhen x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "when" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "when" x )
 
         InputChange AlertSnoozed x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "snoozed_until" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "snoozed_until" x )
 
         InputChange ChartSource x ->
-            ( model, chartSet sheet.id "source" x )
+            ( model, setSetting sheet.id "source" x )
 
         InputChange ChartKind x ->
-            ( model, chartSet sheet.id "kind" x )
+            ( model, setSetting sheet.id "kind" x )
 
         InputChange ChartX x ->
-            ( model, chartSet sheet.id "x" x )
+            ( model, setSetting sheet.id "x" x )
 
         InputChange ChartY x ->
-            ( model, chartSet sheet.id "y" x )
+            ( model, setSetting sheet.id "y" x )
 
         InputChange ChartY2 x ->
-            ( model, chartSet sheet.id "y2" x )
+            ( model, setSetting sheet.id "y2" x )
 
         InputChange ChartSeries x ->
-            ( model, chartSet sheet.id "series" x )
+            ( model, setSetting sheet.id "series" x )
 
-        -- A list, so it cannot go through chartSet, which writes strings. One
+        -- A list, so it cannot go through setSetting, which writes strings. One
         -- line is a day, whitespace, and whatever is left over as the label; a
         -- line with nothing after the day is a mark with no name, and a blank
         -- line is no mark, the way a dashboard's tiles read.
@@ -5315,81 +5241,31 @@ update msg ({ sheet, auth } as model) =
             )
 
         InputChange NetHeaders x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data =
-                    [ { action = "set"
-                      , path = [ E.int 0, E.string "headers" ]
-                      , value = E.string x
-                      }
-                    ]
-                }
-            )
+            ( model, setSetting sheet.id "headers" x )
 
         InputChange NetMethod x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "method" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "method" x )
 
         InputChange NetBody x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "body" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "body" x )
 
         InputChange NetPageBy x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "page_by" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "page_by" x )
 
         InputChange NetPageParam x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "page_param" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "page_param" x )
 
         InputChange NetPagePath x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "page_path" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "page_path" x )
 
         InputChange NetMode x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "mode" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "mode" x )
 
         InputChange NetKey x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "key" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "key" x )
 
         InputChange NetRowsPath x ->
-            ( model
-            , changeDoc
-                { id = sheet.id
-                , data = [ { action = "set", path = [ E.int 0, E.string "rows_path" ], value = E.string x } ]
-                }
-            )
+            ( model, setSetting sheet.id "rows_path" x )
 
         CopyText str ->
             ( model, copyToClipboard str )
@@ -5475,19 +5351,14 @@ update msg ({ sheet, auth } as model) =
             )
 
         ColumnCheck key field input ->
-            case sheet.doc of
-                Ok (Tab table) ->
-                    case table.cols |> Array.toList |> List.filter (\c -> c.key == key) |> List.head of
-                        Just col ->
-                            case setCheck field input col.check of
-                                Err message ->
-                                    ( { model | error = message }, Cmd.none )
+            case ( sheet.doc, colOf sheet key ) of
+                ( Ok (Tab _), Just col ) ->
+                    case setCheck field input col.check of
+                        Err message ->
+                            ( { model | error = message }, Cmd.none )
 
-                                Ok check ->
-                                    ( model, checkColumn { id = sheet.id, key = key, check = encodeCheck check } )
-
-                        Nothing ->
-                            ( model, Cmd.none )
+                        Ok check ->
+                            ( model, checkColumn { id = sheet.id, key = key, check = encodeCheck check } )
 
                 _ ->
                     ( model, Cmd.none )
@@ -5692,7 +5563,6 @@ update msg ({ sheet, auth } as model) =
                 }
 
         FilterInput key value ->
-            -- Create a TextContains filter from the input value
             if String.isEmpty value then
                 ( { model | sheet = { sheet | filters = Dict.remove key sheet.filters } }, Cmd.none )
 
@@ -5741,9 +5611,7 @@ update msg ({ sheet, auth } as model) =
                                                             (\( colIdx, col ) ->
                                                                 let
                                                                     cellVal =
-                                                                        Dict.get col.key row
-                                                                            |> Maybe.andThen (D.decodeValue string >> Result.toMaybe)
-                                                                            |> Maybe.withDefault ""
+                                                                        cellText col.key row
                                                                 in
                                                                 if String.contains (String.toLower findText) (String.toLower cellVal) then
                                                                     Just (xy colIdx (dispIdx + 1))
@@ -5763,7 +5631,6 @@ update msg ({ sheet, auth } as model) =
                                 , currentMatch = 0
                             }
 
-                        -- Select the first match if any
                         newSelect =
                             case List.head matches of
                                 Just idx ->
@@ -5892,7 +5759,6 @@ update msg ({ sheet, auth } as model) =
                     )
 
         EditCommitMove dx dy ->
-            -- Commit the in-progress edit to the current cell, then move the selection
             let
                 ( committed, cmd ) =
                     update (DocMsg (SheetWrite sheet.select.a)) model
@@ -6026,11 +5892,9 @@ update msg ({ sheet, auth } as model) =
                     ( withColumns, Cmd.none )
 
         AutocompleteSelect ref ->
-            -- Insert the selected reference and close autocomplete
             case sheet.queryAutocomplete of
                 Just ac ->
                     let
-                        -- Calculate what to insert (reference minus what's already typed)
                         toInsert =
                             if String.startsWith "{{" ac.trigger then
                                 String.dropLeft (String.length ac.trigger - 2) ref ++ "}}"
@@ -6069,13 +5933,11 @@ update msg ({ sheet, auth } as model) =
             case authMsg of
                 AuthSubmit ->
                     if String.isEmpty auth.password then
-                        -- Signup flow: send verification email
                         ( { model | auth = { auth | state = LoggingIn } }
                         , signup auth.email
                         )
 
                     else
-                        -- Login flow
                         ( { model | auth = { auth | state = LoggingIn } }
                         , login { email = auth.email, password = auth.password }
                         )
@@ -6087,15 +5949,10 @@ update msg ({ sheet, auth } as model) =
 
         AuthResult data ->
             let
-                decoded =
-                    D.decodeValue
-                        (D.oneOf
-                            [ D.field "usr_id" D.string |> D.map (\usrId -> LoggedIn { usrId = usrId })
-                            , D.field "error" D.string |> D.map (\_ -> Anonymous)
-                            , D.succeed Anonymous
-                            ]
-                        )
-                        data
+                newState =
+                    D.decodeValue (D.field "usr_id" D.string) data
+                        |> Result.map (\usrId -> LoggedIn { usrId = usrId })
+                        |> Result.withDefault Anonymous
 
                 -- The account's own address, which the page hands back with a
                 -- restored session: logging in reloads, so what the form knew
@@ -6104,15 +5961,9 @@ update msg ({ sheet, auth } as model) =
                 email =
                     D.decodeValue (D.field "email" D.string) data |> Result.withDefault auth.email
             in
-            case decoded of
-                Ok newState ->
-                    ( { model | auth = { auth | state = newState, email = email, password = "" } }, Cmd.none )
-
-                Err _ ->
-                    ( { model | auth = { auth | state = Anonymous } }, Cmd.none )
+            ( { model | auth = { auth | state = newState, email = email, password = "" } }, Cmd.none )
 
         ClipboardCopy ->
-            -- Copy selected cells to clipboard as TSV
             case sheet.doc of
                 Ok (Tab tbl) ->
                     let
@@ -6394,25 +6245,19 @@ updateDocMsg edit ({ sheet } as model) =
                         CellCheck _ _ ->
                             []
 
-                -- Helper to get old cell value as E.Value (rowIdx is a document coordinate)
+                -- rowIdx is a document coordinate
                 getOldValue : Int -> String -> E.Value
                 getOldValue rowIdx key =
                     table.rows
                         |> Array.get (rowIdx - 1)
                         |> Maybe.andThen (Dict.get key)
-                        |> Maybe.map (\v -> D.decodeValue D.value v |> Result.withDefault E.null)
                         |> Maybe.withDefault E.null
 
                 -- A column addressed by its own key rather than by a position,
                 -- the way every other control in its panel addresses it. A key
                 -- the sheet no longer carries writes nothing.
                 withColumn key make =
-                    table.cols
-                        |> Array.toList
-                        |> List.filter (\c -> c.key == key)
-                        |> List.head
-                        |> Maybe.map make
-                        |> Maybe.withDefault ( [], [] )
+                    colOf sheet key |> Maybe.map make |> Maybe.withDefault ( [], [] )
 
                 -- The split's patches, or why it cannot run. Computed once,
                 -- because the refusal below and the patches above are the two
@@ -6453,7 +6298,6 @@ updateDocMsg edit ({ sheet } as model) =
                         _ ->
                             Ok ( [], [] )
 
-                -- Compute forward and backward patches based on edit type
                 ( forwardPatches, backwardPatches ) =
                     case edit of
                         SheetWrite { x, y } ->
@@ -6653,10 +6497,12 @@ updateDocMsg edit ({ sheet } as model) =
                                                                     [ E.int i
                                                                     , E.int 0
                                                                     , E.object
-                                                                        [ ( "name", E.string col.name )
-                                                                        , ( "type", E.string col.raw )
-                                                                        , ( "key", E.string col.key )
-                                                                        ]
+                                                                        ([ ( "name", E.string col.name )
+                                                                         , ( "type", E.string col.raw )
+                                                                         , ( "key", E.string col.key )
+                                                                         ]
+                                                                            ++ iif (col.check == noCheck) [] [ ( "check", encodeCheck col.check ) ]
+                                                                        )
                                                                     ]
                                                             }
                                                         )
@@ -6889,7 +6735,6 @@ updateDocMsg edit ({ sheet } as model) =
                         _ ->
                             Nothing
 
-                -- Update undo stack if we have patches to track
                 newUndoStack =
                     if List.isEmpty forwardPatches || List.isEmpty backwardPatches then
                         sheet.undoStack
@@ -6897,7 +6742,6 @@ updateDocMsg edit ({ sheet } as model) =
                     else
                         { forward = forwardPatches, backward = backwardPatches } :: sheet.undoStack |> List.take 50
 
-                -- Clear redo stack on new changes (unless no undo tracking)
                 newRedoStack =
                     if List.isEmpty backwardPatches then
                         sheet.redoStack
@@ -12226,8 +12070,8 @@ viewDashboardSettings tiles =
         ]
 
 
-chartSet : Id -> String -> String -> Cmd Msg
-chartSet id field value =
+setSetting : Id -> String -> String -> Cmd Msg
+setSetting id field value =
     changeDoc { id = id, data = [ { action = "set", path = [ E.int 0, E.string field ], value = E.string value } ] }
 
 

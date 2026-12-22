@@ -575,6 +575,24 @@ Deno.test("arranging a sheet writes the arrangement onto its columns", async () 
   assertEquals(checks.map((c) => [c.action, c.path]), [["del", [0, "0", "check"]]]);
   await click(all("span.funnel")[0]);
 
+  // Undoing a column delete puts the column's rule back with it.
+  const ruled = { name: "size", type: "enum:s,m", key: "4", check: { required: true } };
+  open("table:undeleted", [[ruled, { name: "n", type: "int", key: "3" }], { "4": "s", "3": 1 }]);
+  await settle();
+  checks.length = 0;
+  const sized = all("td").find((td) => td.textContent?.trim() === "s");
+  for (const type of ["mouseenter", "mousedown", "mouseup"])
+    sized?.dispatchEvent(new dom.window.MouseEvent(type, { bubbles: type !== "mouseenter" }));
+  await settle();
+  doc.body.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Backspace", ctrlKey: true, bubbles: true }));
+  await settle();
+  app.ports.lineageLoaded.send({ id: "table:undeleted", rows: [] });
+  await until(settle, "the column delete", () => checks.length > 0);
+  checks.length = 0;
+  doc.body.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true }));
+  await until(settle, "the undo of the column delete", () => checks.length > 0);
+  assertEquals(checks[0].value, [0, 0, ruled], "the column comes back whole, its check included");
+
   // A shade written directly on a text column -- never offered by this panel,
   // whose select sits behind the same numeric gate as decimals and format, but
   // reachable by a document from anywhere else, a collaborator's older client
@@ -1463,8 +1481,69 @@ Deno.test("a sheet you cannot write opens with the arrangement this browser kept
 // columns of its own. The library keeps its controls: its order is how you read
 // the list, not a fact about it, and nobody expects a reload to hold it.
 Deno.test("a feed offers no arrangement controls, and a listing still does", async () => {
-  const { app, all, text, settle } = await boot("http://localhost/");
+  const { app, all, text, settle, type_ } = await boot("http://localhost/");
   assert(all("span.funnel").length > 0, "the library is a listing, and sorting it is how you read it");
+
+  // The search box writes `?q=`, and the word "embed" in it is not `?embed=`.
+  const search = () => all("input[placeholder=search]")[0];
+  await type_(search(), "embed");
+  assert(search(), "searching for embed keeps the search box");
+  await type_(search(), "");
+
+  // The shop is the one sheet Elm fetches for itself. An answer that lands after
+  // the page moved to a query must not replace the query's rows.
+  const requests: { timeout: number; answer: (status: number, body: string) => void }[] = [];
+  // Every boot installs its own window's XMLHttpRequest, so nothing puts it back.
+  Object.defineProperty(globalThis, "XMLHttpRequest", {
+    configurable: true,
+    writable: true,
+    value: class {
+      timeout = 0;
+      status = 0;
+      statusText = "";
+      response = "";
+      responseURL = "";
+      heard: Record<string, () => void> = {};
+      addEventListener(name: string, listener: () => void) {
+        this.heard[name] = listener;
+      }
+      open() {}
+      setRequestHeader() {}
+      getAllResponseHeaders() {
+        return "";
+      }
+      send() {
+        requests.push({
+          timeout: this.timeout,
+          answer: (status, body) => {
+            this.status = status;
+            this.response = body;
+            this.heard.load();
+          },
+        });
+      }
+    },
+  });
+  const openShop = async () => {
+    app.ports.docSelected.send({ id: "shop", data: { doc: { type: "shop" } } });
+    await settle();
+  };
+  await openShop();
+  assertEquals(requests.map((r) => r.timeout), [10000], "the shop's one request gives up after 10 s");
+  app.ports.docSelected.send({
+    id: "query:late",
+    data: { doc: { type: "query", data: [{ lang: "sql", code: "select 1" }] } },
+  });
+  app.ports.docQueried.send({ id: "query:late", data: [[{ name: "n", type: "text", key: "n" }], { n: "my row" }] });
+  await settle();
+  requests[0].answer(200, JSON.stringify({ data: [[{ name: "n", type: "text", key: "n" }], { n: "a listing" }] }));
+  await settle();
+  assert(all("td").some((td) => td.textContent?.trim() === "my row"), "the query keeps its own rows");
+  assert(!text().includes("a listing"), "and draws none of the shop's");
+  await openShop();
+  requests[1].answer(503, "");
+  await settle();
+  assert(text().includes("received HTTP 503. Source: GET /shop."), `a refusal says what came back: ${text()}`);
 
   app.ports.docSelected.send({
     id: "net-http:feed",

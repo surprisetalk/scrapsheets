@@ -455,6 +455,19 @@ suite =
                             |> Array.map Tuple.first
                             |> Array.toList
                             |> Expect.equal [ 1, 0 ]
+                , test "a column of numbers and text sorts one way, whatever order the rows arrive in" <|
+                    \_ ->
+                        let
+                            sorted cells =
+                                filterAndSortIndexed ""
+                                    { emptySheet | sort = [ ( "0", Ascending ) ] }
+                                    cols0
+                                    (Array.fromList (List.map (\cell -> Dict.fromList [ ( "0", E.string cell ) ]) cells))
+                                    |> Array.toList
+                                    |> List.filterMap (\( i, _ ) -> List.head (List.drop i cells))
+                        in
+                        [ sorted [ "9", "10", "1a", "" ], sorted [ "1a", "", "9", "10" ], sorted [ "10", "1a", "", "9" ] ]
+                            |> Expect.equal (List.repeat 3 [ "", "9", "10", "1a" ])
                 , test "a plain click cycles asc, desc, off and drops the other keys" <|
                     \_ ->
                         let
@@ -623,6 +636,17 @@ suite =
                     \_ ->
                         parseCsv "a,,c"
                             |> Expect.equal [ [ "a", "", "c" ] ]
+                , test "a quoted field keeps its newline, a mid-field quote is text, and only an empty line is dropped" <|
+                    \_ ->
+                        [ parseCsv "name,note\u{000D}\n\"Ann\",\"a\nb\"\u{000D}\n"
+                        , parseCsv "6\" bolt, steel\nnut, brass"
+                        , parseCsv "\"a, b\"\n\"\"\n\nc"
+                        ]
+                            |> Expect.equal
+                                [ [ [ "name", "note" ], [ "Ann", "a\nb" ] ]
+                                , [ [ "6\" bolt", "steel" ], [ "nut", "brass" ] ]
+                                , [ [ "a, b" ], [ "" ], [ "c" ] ]
+                                ]
                 ]
             , describe "parseJson"
                 [ test "parses array of arrays" <|
@@ -634,6 +658,10 @@ suite =
                         parseJson "[{\"x\": 1, \"y\": 2}]"
                             |> Result.map (List.head >> Maybe.map List.sort)
                             |> Expect.equal (Ok (Just [ "1", "2" ]))
+                , test "a key only a later object holds is a column too" <|
+                    \_ ->
+                        parseJson "[{\"a\":1},{\"a\":2,\"b\":3}]"
+                            |> Expect.equal (Ok [ [ "1", "" ], [ "2", "3" ] ])
                 , test "handles mixed types in arrays" <|
                     \_ ->
                         parseJson "[[1, \"two\", true, null]]"
