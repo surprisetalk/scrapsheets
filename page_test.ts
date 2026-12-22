@@ -1005,8 +1005,6 @@ Deno.test("a sheet opens arranged the way it was left", async () => {
   assertEquals(patches.map((p) => [p.action, p.path, p.value]), [["set", [1, "0"], ["blue", "green"]]]);
 });
 
-// TODO: You: keep or restore the test removed here: a query sheet's sort in its view map, which glue_test.ts reads through the real port.
-
 // A query's columns sort, filter and hide, and its rows are a table the view
 // already draws, so the keyboard walks it the way it walks a table. A cell in
 // it is computed, so a keystroke that would open an editor is refused by name.
@@ -1434,8 +1432,6 @@ Deno.test("dragging a row onto another moves it there, and a sorted table offers
   await type_(all('input[placeholder="search"]')[0], "Fr");
   assertEquals(all(`span.grab[title^="drag onto the row"]`).length, 0, "a searched table offers no row handle");
 });
-
-// TODO: You: keep or restore the test removed here: a read-only sheet's kept arrangement, which library_test.ts merges and glue_test.ts reloads.
 
 // A feed's rows are the log of what happened to the sheet, and `arrange` has
 // nowhere to put an arrangement on one, so a sort there worked and then forgot

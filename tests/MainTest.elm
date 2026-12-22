@@ -208,8 +208,6 @@ suite =
                             |> Expect.equal [ Ok [ ( 1, "focus-cell" ) ], Ok [ ( 1, "focus-pin" ), ( 2, "focus-cell" ) ], Ok [] ]
                  ]
                 )
-
-            -- TODO: You: keep or restore the test removed here: moveSelection, which only its tests called. clampIndex has its own.
             , describe "nextSortOrder"
                 [ test "Nothing -> Ascending" <|
                     \_ ->
@@ -224,8 +222,6 @@ suite =
                         nextSortOrder (Just Descending)
                             |> Expect.equal Nothing
                 ]
-
-            -- TODO: You: keep or restore the test removed here: xy and rect, one-line constructors that the drop and nudge tests build with.
             , describe "normalizeRect"
                 [ test "normalizes rect with a < b" <|
                     \_ ->
@@ -507,8 +503,6 @@ suite =
                     \_ ->
                         rectToIndices { a = { x = 2, y = 3 }, b = { x = 2, y = 3 } }
                             |> Expect.equal [ { x = 2, y = 3 } ]
-
-                -- TODO: You: keep or restore the test removed here: the length of a 2x2 rect's cells, which the row-major test lists.
                 , test "handles reversed rect" <|
                     \_ ->
                         rectToIndices { a = { x = 2, y = 2 }, b = { x = 1, y = 1 } }

@@ -115,7 +115,6 @@ Deno.test("index.html has correct WASM initialization", async () => {
     "Should have import map entry for @automerge/automerge/slim",
   );
 
-  // TODO: You: keep or restore the test removed here: initializeWasm, Repo and the websocket adapter by name, which the lint test and every glue boot need.
   // Check for local WASM fetch
   assertEquals(
     html.includes('fetch("/automerge.wasm")'),
@@ -479,7 +478,6 @@ Deno.test("nothing the page loads reaches a CDN at runtime", async () => {
   );
 });
 
-// TODO: You: keep or restore the test removed here: dist served by @std/http, which production does not use. The bytes are still read.
 Deno.test("dist holds a WASM file", () => {
   assertEquals([...Deno.readFileSync(dir + "dist/automerge.wasm").slice(0, 4)], [0x00, 0x61, 0x73, 0x6d]);
 });

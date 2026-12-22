@@ -1929,8 +1929,6 @@ Deno.test(async function allTests(t) {
       Deno.env.delete("STRIPE_WEBHOOK_SECRET");
     }
 
-    // TODO: You: keep or restore the test removed here: a literal select and a top-level union all, whose names and rows later steps read over the same route.
-
     // The UDFs registered by src/sql.mjs. These run in the browser too, from the
     // same module, so a passing case here is a passing case there.
     {

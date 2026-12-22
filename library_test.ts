@@ -2556,8 +2556,6 @@ Deno.test("explain answers the query's profile in the page, one row per stage", 
   assertEquals(nested[1].rows_in, nested[0].rows_out, "and they are what the plan takes in");
 });
 
-// TODO: You: keep or restore the test removed here: a cell that contradicts its type, whose row 2 the describe test above now asserts.
-
 Deno.test("a run answers the columns a typo should be matched against, its own sheets' and no others", async () => {
   const sheet = (name: string, type: string) => ({
     doc: { type: "table", data: [[{ key: "0", name, type }], { 0: 7 }] },
