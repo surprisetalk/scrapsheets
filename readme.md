@@ -143,6 +143,963 @@ agent; to ask about it, open an issue here.
   could reach pc's own services. The fence stops it in the kernel. Alternative: connect to the address the check
   resolved. Deno's `fetch` cannot pin an address, and a pinned TLS connection needs the name for SNI.
 
+### Tests
+
+`deno test --parallel` runs files side by side, so the slowest file sets the suite's time. Split a file only when it is
+that file. Keep the jsdom pairs even in boots: `grep -c "await boot(" page_test.ts library_test.ts`, and the same for
+`glue(` in `glue_test.ts sync_test.ts`.
+
+- `main_test.ts` and `server_test.ts` — the server, in two halves of ordered `t.step`s (the cut is before the MCP step).
+  `main_harness.ts` holds the shared boot and helpers. Each half runs in its own OS process, because `main.ts` reads
+  `DATABASE_URL` from `Deno.env` at import and in the codex check, steps set and delete the Stripe and Resend keys, and
+  `--parallel` runs files as workers of one process. The task gives `server_test.ts` `DATABASE_URL` on `5436` and the
+  `--parallel` run `5434`, each with `?max=1` (the gateway serves one PGlite session). Each half gets its own temp
+  `AUTOMERGE_DIR`, removed when the task ends, so tests never write the dev `data/automerge`. The harness reads its port
+  from `DATABASE_URL`; the codex PGlite is the port + 1 and a dead port is the port + 4 or + 5, so no half meets the
+  other's gateway. A step depends on the steps before it in its own file only. Run `server_test.ts` alone with
+  `DATABASE_URL` and a scratch `AUTOMERGE_DIR` set. `--filter` does not match step names. The empty cluster loads from
+  `data/pglite-<key>.tar`, keyed by the resolved PGlite path; the first run on a machine writes it. If PGlite refuses
+  it, delete the file. The codex database is cloned from that cluster, built on first connect. `serve()` gives each
+  PGlite session to one connection at a time, until that connection's Terminate or a timeout. A DSN that must fail names
+  a loopback port nobody listens on, never a hostname. `request()` clears `rateLimitBuckets`; the limiter steps call
+  `app.request` directly.
+- `examples_test.ts` — every bundled sheet through both engines (`npm:alasql`, `src/alasql.mjs`), row for row. Refuses a
+  chart source with a repeated (series, x) pair.
+- `page_test.ts` — the table and the query sheet: render, sort, arrange, keyboard.
+- `library_test.ts` — the library, the sheets opened from it (feed, alert, chart, dashboard), the palette, the history
+  modal, and the parts of `src/page.mjs` that need no page.
+- `glue_test.ts` — what the glue does to a document.
+- `sync_test.ts` — what arrives from outside: a CSV chosen or dropped, a socket report, a fork, a real automerge
+  document and its history, promote (on `realRepo`; a second repo from `link()` edits the source), the row and column
+  verbs, and `src/sw.js` over a hand-made `self`, `caches` and `fetch`.
+- `page_harness.ts` — shared by the four jsdom files: compiled Elm, window globals, `boot`, `rendered()`, `until`,
+  `settle(ms)`, the page-side engine. Refuses a `dist` older than `src`.
+- `glue_harness.ts` — `glue()` runs `index.html`'s module script over jsdom with `fetch` and `WebSocket` recorded.
+  `holdTimers()` holds every timer of a second or more until the test fires it: play a race or a timeout with it and a
+  promise in `docs` or `respond`, never with a wait. `docs` hands it a synced document. `realRepo` swaps in real
+  automerge. `deps` supplies every name `index.html` imports, under its own spelling; a renamed import is refused.
+- `browser_test.ts` — no browser. `dist` is fresh, `index.html` wires the WASM and import map, every root-absolute asset
+  is in `_redirects`, imports resolve, nothing reaches a CDN. Lints `index.html`'s module script and `src/sw.js` through
+  `deno lint` (`BROWSER_GLOBALS` is the allowlist). Holds the language-boundary copies equal (see Limits and copies).
+- `tests/MainTest.elm` via `elm_test.ts` — pure Elm.
+
+Which harness call to use:
+
+- `boot` for what the page renders. `rendered()` when the test writes nothing to the model.
+- `glue` for what the glue does. `realRepo` when a patch must mean the same to real automerge.
+- `until()` waits for something to happen. `settle(ms)` only proves that something did **not** happen, or waits on a
+  named real timer.
+
+Measured dead ends: `elm make --optimize` changes nothing; the flat `settle(ms)` waits cannot shrink; deno-dom lacks
+`replaceData`. A boot costs Elm's first paint, so the levers are fewer boots or another file.
+
+### Commands
+
+- `deno task build` — copy `src/*` to `dist`, then `elm make`.
+- `deno task dev` — build, then serve `dist`.
+- `deno task test` — the whole suite. Never a bare `deno test --allow-all` over all of it: only the task sets
+  `JWT_SECRET`, `TOKEN_SECRET`, `DSN_ENCRYPTION_KEY` and `DATABASE_URL`, and `main.ts` refuses to load without the first
+  three. The task builds `dist` once, then runs three jobs at once: one type check (`deno test --no-run`, because
+  `deno check` downloads npm packages even with `--cached-only`), the `--parallel` run (without `server_test.ts`), and
+  `server_test.ts` as its own process. Every job runs `--cached-only`; on a cold cache, run `deno install` and
+  `deno check main.ts *_test.ts` once. It fails if any job fails. `.githooks/pre-push` fails when it used more than 160
+  CPU seconds. Time one page file with `deno test --allow-all --no-check <file>`; `main_test.ts` and `server_test.ts`
+  also need the task's variables and a scratch `AUTOMERGE_DIR` (see Tests). Check `top` first: a build job on the
+  machine makes every timing wrong.
+- Floor on pc: the suite takes 15 to 17 s, and the hook about 20 s. The bottleneck is CPU: the suite needs about 76 s of
+  it (52 s in the jsdom files, 12 s in each server half), and pc's other work holds about half of its 16 threads. More
+  workers make it slower.
+- `deno task review` — elm-review. Keep it at zero suppressions. It and `elm_test.ts` run under `npx -p elm@0.19.2-0`,
+  because elm.json pins 0.19.2 and Homebrew's `elm` is 0.19.3; a cached `elm-stuff` hides the mismatch.
+- `deno task serve` — production, on pc: the `scrapsheets` unit in `/etc/nixos/flake.nix` runs it from this clone,
+  fenced off pc's network, on the socket `/run/scrapsheets/web.sock` that the Cloudflare tunnel reaches. A change to
+  `.git/logs/HEAD` (a commit) restarts it. Documents live in `data/automerge`, and `data/nightly.dump` is the nightly
+  `pg_dump`.
+- `deno task status` — grade the deployed `GET /status`; exit nonzero below 1.0. snitch runs it every hour and mails the
+  result each morning. It imports nothing, gives the endpoint 0.8 s, and always prints its own two conditions.
+- `.githooks/pre-commit` — every check that needs no network. It stores the suite's CPU seconds in `.git/suite-cpu` for
+  `.githooks/pre-push`. It exports a test value for every key in `.env` and refuses to run when `.env` holds a key it
+  does not set, so no test reads production's `DATABASE_URL`. It runs deno `--cached-only`,
+  `deno task --node-modules-dir=manual` and npx with `npm_config_offline`. The schema round-trip runs in a throwaway
+  cluster on a unix socket in a temp folder.
+- `deno audit` — CI and `.githooks/pre-push` fail on an advisory against `deno.lock`. A fix that is a transitive version
+  goes in `package.json`'s `overrides`, then the lock is regenerated. `deno install --frozen=false` keeps a locked
+  version that the override no longer allows: first drop from `deno.lock` the top specifier that pulls it and the npm
+  entries on that chain.
+- `deno task vendor` — rebuild the browser bundles after you bump the versions at the top of `vendor.ts`.
+- `deno task db:plan` / `db:apply` — read the generated migration, then apply it. **On pc, `.env` is production's:
+  `DATABASE_URL` is the `scrapsheets` database.** `db:apply` does not prompt. It allows only
+  `INDEX_BUILD,INDEX_DROPPED`. For a migration with another hazard, run `pg-schema-diff apply` by hand with that one
+  hazard added. Do not widen the task.
+- `npx --yes elm-format@0.8.8 --yes src/Main.elm tests/MainTest.elm` — format Elm. Deno cannot run it: its `bin` is a
+  native binary.
+- Watch: `watch src { try { cp -vu src/* dist ; elm make src/Main.elm --debug --output=dist/index.js } }`
+
+**Schema changes.** Edit `schema/db.sql`. DML is never generated; splice it in with `--insert-statement`. Local Postgres
+is `postgresql://postgres@127.0.0.1:5434/postgres`; tests need none. Deploy first whichever half the other half needs:
+
+- A check constraint on a column `seed()` writes: backfill, deploy the code, then `db:apply`. Postgres checks an
+  upsert's proposed row before the conflict, so the reverse order fails every request.
+- A table the code writes on every request (like `audit`): `db:apply`, then deploy.
+
+### Limits and copies
+
+- **One refusal shape.** Every 4xx/5xx is `bad(status, headline, fields)`: expected, received, source, fix. `Received`
+  goes through `show()`, never `JSON.stringify`. At the boundary: a NUL in a path or query is refused before routing,
+  `bodyLimit` caps bodies at `BODY_CAP`, and `jsonBody()` reads every JSON body. `cselect()` refuses a bad `limit` or
+  `offset`. A surviving `throw new HTTPException` only passes through an `explain()` block. Tests wait on
+  `errorLogged()`, never on a sleep.
+- **One engine, two hosts.** `src/sql.mjs` runs on the server (`npm:alasql`) and in the page (`/alasql.mjs`). Both call
+  `toRecords()`, `loadRefs()` and `planQuery()`; where a sheet comes from is an argument. A query means the same in
+  both.
+- **Rows are keyed by column name at every boundary**: `GET`/`POST /sheet/:id`, every export, every MCP tool. `col.key`
+  never leaves the document. Two columns of one name: refused on read, export and `write_cells`; the importer and
+  `nameClash()` refuse to make one.
+- **One budget per sheet.** `spend(sheet_id, what, rows, bytes, fix)` on `hookBucket()`, synchronous. Every door into a
+  document sheet spends one unit: a webhook delivery, a socket report, a whole read through `sheet()`, an append and a
+  `write_cells` call (each with its bytes as volume). Computed sheets are free. Spend after the access check. The
+  refusal is an unlogged 429.
+- **One account is bounded.** `rateLimit()` on `accountBuckets`. `assertSheetsQuota()` at claim, import and purchase.
+  `assertRoom()` caps rows at `MAX_QUERY_ROWS` at import, at append and on a `write_cells` call that appends.
+  `sendWithinQuota()` caps alert deliveries a day, email and url alike. A refusal that changed what an account keeps or
+  sends says "quota".
+- **One definition each:** `POLL_OK`, `ALERT_OK`, `RUN_OF`, `RUN_OK`, `pauseSwitch`. `GET /status` and
+  `library:freshness` read them. A `null` from `pauseSwitch` is "unknown" in freshness and "running" in status.
+- **Secrets never reach a document.** A net-http header says `{{secret:name}}`, resolved at fetch time into a separate
+  object. `assertNoKeys()` scans on `POST /library/:id/public` and a priced `POST /sell/:id`, after the owner check,
+  bounded by `KEY_SCAN_CELLS` and `KEY_SCAN_BYTES`. `KEY_SHAPES` has no override. `PII_SHAPES` (email, phone, US SSN, a
+  card `luhn()` accepts) is overridden by `personal: true`, a boolean `claimsPersonal()` checks. Refusals name the
+  column and the 1-based row, never the value. A scan that cannot run refuses: the computed ids, `library:lineage` and
+  the `codex-` prefix are named skips, and a document that will not load refuses the publish. A codex ref is query code,
+  scanned as text; its rows never enter a document.
+- **A column type is one word everywhere.** `COLUMN_TYPES` in `src/sql.mjs` is the list; an `as` alias is read and never
+  written. `CANONICAL_TYPES` is what may be written. `NUMERIC_TYPES` and `JSON_TYPES` derive through `canonicalType()`.
+  `checkColumnTypes` refuses a spelling outside the list. `money:` plus three capitals (`MONEY_SHAPE`, shape only) is a
+  family like `enum:` and `multi:`, never a key; `numericType()` is `NUMERIC_TYPES` plus that family and is every
+  numeric test (`checkColumnTypes`, xlsx, parquet, `write_cells`). `money:USD` is legal and counts as `usd`.
+  `MINOR_UNITS` lists only the ISO 4217 codes whose minor unit is not 2; every other code draws 2.
+- **A column's check runs at both write doors.** `check: { required, unique, min, max }` sits beside `type` in
+  `data[0]`. `checkConstraints()` runs in `POST /sheet/:id` and `write_cells`, after `checkColumnTypes` and before
+  `spend`, so a refusal writes and spends nothing. It blames only the rows the write touched; `unique` compares them
+  with every row, ignores blanks and matches the exact value; `min` and `max` need a numeric column and read a numeric
+  string there as its number. An `enum:` column is held to its options only where a check is present (`{}` counts, so
+  the panel deletes an empty check). A check that cannot be read refuses every write. Rows are keyed by column name
+  inside it. The socket does not enforce it: an edit that arrives over sync cannot be refused. The page runs it on its
+  own edits as advice, never on a peer's. `readImport` makes new sheets whose columns carry no check, and
+  `POST /net/:id` stores a body as a text row of `net`, which has no columns, so neither door has a check to run. The
+  column panel runs the same function through `checkAnswer()` before it writes a rule.
+- **Language-boundary copies.** `browser_test.ts` reads both sides as source text and fails on drift, compared as sets:
+  - `CHART_KINDS` (`src/sql.mjs`) ↔ `kindSpec` (`Main.elm`)
+  - `NET_METHODS` (`main.ts`) ↔ `netMethods`
+  - `CODEX_OPS`'s keys ↔ `codexOps`, and `CODEX_FILTERS_MAX` ↔ `codexFiltersMax`
+  - `MONEY_SHAPE` ↔ `isMoney`, and `CHECK_KEYS` ↔ `checkDecoder`
+  - `MINOR_UNITS` ↔ `minorUnits`, as code and digits pairs
+  - `NET_MODES` ↔ `netModes`
+  - `PAGE_BY` ↔ `pageBy`
+  - `ALERT_WHEN` ↔ `whenSpec`
+  - `COLUMN_TYPES` ↔ `main.ts`'s `Type` union ↔ `columnTypes` / `typeAliases`
+  - `SHELL` (`src/sw.js`) ↔ `_redirects`, both directions
+
+  Held equal elsewhere: `similarity` / `soundex` (`src/sql.mjs` ↔ `Main.elm`) by the same pairs in `main_test.ts` and
+  `tests/MainTest.elm`.
+
+### Backend (`main.ts`)
+
+One file on purpose; the header comment says why. The `// ---` sections, in file order:
+
+`refusals` · `secrets & crypto` · `webhook signing` · `types` · `sheet & query core` · `database` · `app & middleware` ·
+`seeding` · `automerge sync` · `live portals` · `public routes` · `status` · `delivery signatures` · `delivery budgets`
+· `net-http polling` · `alerts` · `authenticated routes` · `freshness` · `sharing` · `secrets` · `import/export` ·
+`codex (external databases)` · `mcp`
+
+**Sheets**
+
+- Types (the check constraint in `schema/db.sql` is the list): `template`, `table`, `net-hook`, `net-http`,
+  `net-socket`, `query`, `portal`, `alert`, `chart`, `dashboard`, `codex-*`. A sheet id is `type:doc_id`.
+- Computed sheets answer through `sheet()` with no automerge document: `library:freshness`, `library:lineage`,
+  `library:audit`, `net-hook:errors`, `net-hook:reports`. `isOperator()` is whoever reads `net-hook:errors`;
+  `OPERATOR_EMAIL` gets it at seed.
+- A new computed sheet registers in three places: the early return in `sheet()`, `assertNoKeys`'s skip list, and its
+  `GET /library/...` route. One with a `sheet` row also goes in `GET /library.zip`'s exclusion list.
+
+**Access**
+
+- Auth: JWT middleware. A per-sheet `scrapsheets-key` is scoped by a path check before routing, over `/sheet/:id`,
+  `/openapi/:id`, `/mcp/:id`. `POST /library/:id/secret` mints it under `API_KEY_NAMES`: `api` writes, `api-read` reads.
+  `apiKeyScope` sets `key_sheet` / `key_scope` (unset under a JWT). `assertKeyWrites` refuses a read-only key where the
+  verb is: the path check for `POST /sheet/:id`, and inside `write_cells`. Email through Resend.
+- Sync: automerge `NodeWSServerAdapter` behind a ws-shim over Hono's `upgradeWebSocket`. `syncRole` checks access per
+  message. A viewer's frames are decoded and refused if they carry changes. `grantSync` answers "owner" through
+  `pendingSync` while a claim fetches its document; `PUT /library/:id` deletes the grant once its `sheet_usr` row lands,
+  so a downgrade reaches a minted key at once. Before `syncRole`, every frame that names a document spends one token
+  from a per-connection bucket (`FRAME_RATE` a second, `FRAME_BURST` deep, far above a real client's open) and one from
+  `accountFrames`, shared by a signed-in account's connections (`ACCOUNT_FRAME_RATE`, `ACCOUNT_FRAME_BURST`, keyed by
+  `usr_id`, bounded by `bound()`, swept with the rate-limit buckets; a signed-out socket has only its own bucket, since
+  readers behind one address must not close together), and an `ephemeral` frame also spends one from its own
+  (`EPHEMERAL_RATE`, `EPHEMERAL_BURST`) and is refused past `EPHEMERAL_BYTES_MAX` bytes. Past either frame bound the
+  socket gets one `error` frame and closes, because a dropped sync frame wedges the protocol and a reconnect starts
+  fresh. An ephemeral frame over its bound is dropped, with at most one `error` frame per `NOTICE_MS`, and the socket
+  stays open. A document id past `DOCUMENT_ID_MAX` has no role and is never cached; one that is not text gets an `error`
+  frame and is dropped before the bucket, since a throw inside the queue silences the connection. `syncRole` evicts its
+  oldest cache entry through `bound()`.
+- Presence stamp: every `ephemeral` frame that survives the buckets goes through `stampPresence`. The connection reads
+  `peerIdentity(auth.usr_id)` once at upgrade: `usr.name` cut to `PEER_NAME_MAX`, else "someone"; no `usr_id` (signed
+  out, or a share-link token) is "guest". In a `__presence` message the server sets `state.name` (and `state.colour`, a
+  SHA-256 of `usr_id`, for a signed-in account) on a `snapshot`, and overwrites the value of an `update` whose channel
+  is `name` (or `colour` for a signed-in account), so a client cannot claim another's name or colour. The stamp looks up
+  channels with `Object.hasOwn`. A guest keeps the colour its tab sent. Any other channel (`cell`) and any frame that is
+  not CBOR presence relay unchanged. `EPHEMERAL_BYTES_MAX` is checked on the frame as sent, before the stamp.
+- Members: `GET /library/:id/share` answers only an account with a `sheet_usr` row on that sheet id, in any role. A
+  purchase and `sheet.public` read the rows, and get a 403 that names the share route and no member. The settings panel
+  reads that 403 on the list call alone as no share: `shareAction` answers `members: null`, `updateShareLoad` keeps
+  `noShare` until an answer carries `members`, and the panel hides the member list, the share form and the public flag,
+  and says why.
+- Audit: the `audit` table, read as `library:audit`. `record()` is the one writer. HTTP routes in `AUDITED` log after
+  success; a pre-flight logs before it sends; `GET /library.zip` logs `export` per sheet it holds; the socket logs
+  `open` and a first `edit` per peer per document; MCP logs `mcp <tool>` on the sheet the call names; a query logs
+  `query` per sheet it resolves. A row that cannot be written fails its request.
+
+**Inbound**
+
+- Webhook ingest: `POST /net/:id`, always signed (`scrapsheets-signature: t=…,v2=…`, or Stripe / GitHub / Shopify by the
+  stored secret's name). `net_hook_signature_idx` on the verified digest refuses a replay.
+- Socket health: `POST /library/:id/socket` from a browser with the tab open. States: `connected`, `error`, never a
+  close. Freshness lists a `net-socket` sheet only after its first `SOCKET` run.
+- Import: `readImport()` is the one CSV reader. A numeric cell goes through `checkColumnTypes()` one cell at a time, and
+  the refusal names the line. `POST /import/preview` answers columns, types and first rows. `POST /import/csv?types=…`
+  makes the sheet; `types` is keyed by column name and checked against `CANONICAL_TYPES`, the `money:` family and the
+  `multi:` family `knownType()` accepts. Inference never guesses money. A money column imports its cells as numbers
+  through `numericType()`. `inferType` proposes `multi:<options>` (first-seen order) for a column where every non-blank
+  cell splits on commas into picks, no cell names a pick twice, at least one cell holds two, and at most
+  `MULTI_GUESS_MAX` options exist; the guesses run num, bool, multi, text, and a column holding a zero-padded value is
+  never num. `parseDelimited` turns a multi cell into its array (blank is null). `GET /openapi/:id` writes a multi
+  column as `{ type: "array", items: { type: "string", enum } }`.
+
+**Polling**
+
+- `pollOnce` every 15 seconds under one re-entrancy flag: `pollNetOnce`, then `pollAlertOnce`. Each half catches its own
+  error and spends its own cycle budget (`POLL_CYCLE_MS`, `ALERT_CYCLE_MS`). `pollNetSheet` / `pollAlertSheet` are the
+  one-sheet halves the timer and `POST /library/:id/run` share.
+- Request: `method` is one of `NET_METHODS`; `netRequest` refuses a GET with a body. Headers and `body` resolve
+  `{{secret:name}}`; only `body` resolves `{{cursor}}`, and the `cursor` field names the URL parameter that carries the
+  same watermark. A failure row's repro keeps the unresolved text. Conditional requests, per-host `Retry-After`, bounded
+  retries. One `net` row per run, quiet runs too. Every row carries its verb and the watermark.
+- Shape: `meta.shape` from `shapeOf`. A different shape adds `meta.shape_change` (`shapeChange`), and `POLL_OK` grades
+  that run failed.
+- Repeats: a good body's digest goes in `meta.sig`. `net_hook_signature_idx` refuses the repeat, and `netRow` moves the
+  matched row to now, marked `repeated`.
+- A query over a net-http sheet reads only `POLL_OK` rows. The sheet view and the export show the whole log.
+- Paging: `pageConfig()` reads `page_by` (one of `PAGE_BY`: `page`, `offset`, `cursor`, `link`), `page_param`,
+  `page_path`. `pageRows()` parses a page (a top-level array, or the one array-valued key; two is refused). `nextPage()`
+  stops. The pages concatenate into one body, bounded by `PAGE_MAX` and by `BODY_CAP` on the summed parsed size. A
+  `link` next page must share the sheet's origin. A failure on any page fails the whole poll and keeps nothing. Page one
+  alone carries the validators, `{{cursor}}` and the host hold. Pre-flight is always one request.
+- Storage: `storeConfig()` reads `mode` (one of `NET_MODES`: `append`, the default; `replace`; `upsert`), `key`
+  (`upsert` only) and `rows_path`. `NET_PATH` checks every dotted path; `atNames()` walks one. `netRow()` inserts and
+  supersedes in one transaction: `replace` deletes earlier `POLL_OK` rows; `upsert` writes `meta.keys` through
+  `rowKeys()` (refuses a missing key and a number past `Number.MAX_SAFE_INTEGER`) and deletes earlier rows whose keys
+  overlap. Only a 2xx supersedes. A 304 keeps the moved row's meta and overwrites only what not-modified changes.
+- `namedRows()` applies `rows_path` when there is no paging. It refuses an answer that is already an array, and a row
+  that is not an object.
+- Pause and run: `paused: true` in `data[0]` skips a net-http or alert sheet and keeps its due entry. A paused sheet
+  leaves the two liveness conditions until `OVERDUE_MAX`. `nextDue()` is the one due-time rule both pollers call:
+  `interval` clamped to `INTERVAL_MIN_S`..`INTERVAL_MAX_S`, or croner's next `cron` run, narrowed to a `business_day`
+  when one is set. `POST /library/:id/run` needs `assertSheetEditor`, spends `runs`, and answers the newest `net` row at
+  or after a watermark from Postgres's clock, as epoch seconds (`net.created_at` has no timezone). Refusals: paused 409,
+  wrong type 400, nothing recorded 409\. A body may carry `cursor`, an ISO date or a zoned date and time:
+  `pollNetSheet`'s `since` replaces the stored watermark in the cursor parameter and in `{{cursor}}`, and sends no
+  conditional header. A good run still writes `cursor` as now. A bad cursor is 400, a cursor on an alert 400, a cursor
+  on a `replace` feed 409, a cursor on a feed with no `cursor` field and no `{{cursor}}` in its body 409. Freshness adds
+  `paused` and `next_run`.
+- Schedule: `cron` (five fields, `npm:croner`, `mode: "5-part"`), `timezone` (an IANA name, UTC when absent) and
+  `business_day` sit in `data[0]` of a net-http or alert sheet. `cron` wins over `interval`, and croner only computes
+  the time; `interval = ceil((due - now) / 1000)`. `business_day` is 1..`BUSINESS_DAY_MAX`, or the same range negated to
+  count from the month's end (-1 is the last). It needs a cron with `*` in both day fields: the cron gives the time and
+  the months. `nextDue()` walks croner's runs, at most `BUSINESS_DAY_WALK_MAX`, to the first whose date in the zone
+  (`Intl.DateTimeFormat`) is `nthWeekday()`; a month with too few weekdays is walked past. A business day is a weekday,
+  and holidays are not skipped. `nextDue()` refuses a cron or timezone that is not text, a pattern or zone croner
+  refuses, a pattern that never fires again, a next run past `INTERVAL_MAX_S`, a timezone with no cron, an interval that
+  is not positive, a business day that is not a whole number in range, a business day with no cron or beside a cron that
+  names days, and a walk past its bound. An empty string is absent. A refusal is the feed's failure row or the alert's
+  error run, and the sheet stays due in an hour. Every row both pollers write carries `meta.interval`; a feed's rides
+  `carried`. The feed liveness condition grades each feed against `greatest(POLL_STALE_S, 2 * meta.interval)` off its
+  newest poll; the alert one against `2 * meta.interval`.
+
+**Feed bodies**
+
+- `BODY_PARSERS` maps a declared content type to a reader. `readFeedBody` is the one reader, for the poller and for
+  `POST /net/:id`. An unlisted type (JSON too) is stored as text. A non-2xx body is never parsed. A parsed body is
+  stored as the JSON text it means.
+- `BODY_CAP` bounds three numbers apart: wire bytes, decompressed bytes, and the size the body means.
+- A NUL is refused as `readFeedBody`'s last check, on what is stored.
+- `jsonMeant()`: a declared `application/json` is trusted. A type this server guessed (a gzip's content, a zip member's
+  name) must pass `JSON.parse`. The text that arrived is stored, so `meta.sig` stays stable.
+- CSV and TSV go through `parseDelimited`, shared with `readImport()`. NDJSON is one value per line.
+- `expand()` is the one bounded decompressor, fed `EXPAND_SLICE` at a time. A gzip's content is Parquet if
+  `parquetFramed()` finds `PARQUET_MAGIC` at both ends, else JSON if it starts with `[` or `{`, else CSV.
+- Zip: `zipMembers()` reads the central directory; `zipData()` checks the length and `crc32()`. `ZIP_MEMBERS` maps
+  extension to type and names no archive; with `BODY_DEPTH_MAX` that bounds nesting. Exactly one nameable member;
+  directories and `__MACOSX/` are not candidates. Refused: zip64, encryption, a method other than stored or deflate. A
+  member name never enters a headline and always goes through `show()`; `NAMES_MAX` bounds a list of names.
+- XML: `npm:fast-xml-parser`. `xmlDoc()` runs `XMLValidator` before `XMLParser`. `parseTagValue: false`, attributes
+  under `@`, `removeNSPrefix`. `xmlReaderFor(rowsPath)` holds `item`, `entry` and `rows_path` to arrays. RSS and Atom:
+  `xmlRows()` collects `<item>` / `<entry>` depth first in document order, bounded by `XML_NODES_MAX`, and refuses a row
+  that is not an object. `xmlFeedRoot()` refuses a root not in `XML_FEED_ROOTS`. Generic XML stores the document;
+  `rows_path` picks the rows.
+- HTML: `npm:linkedom`. `htmlDelimited()` takes the page's one `<table>` (more is refused, named by id, caption or
+  text), orders rows by `SECTION_RANK`, reads cells through `markupCell()`, and writes a quoted file for
+  `parseDelimited`. An empty table or row is refused.
+- Parquet: read as bytes. `parquetRows()` checks `PARQUET_MAGIC` at both ends through `parquetFramed()`, and refuses a
+  footer that declares more than `BODY_CAP` rows and values. Compressed codecs are not supported. An INT64 is a number
+  inside the safe range, else decimal text. A Date is ISO text. `application/octet-stream` is not parsed.
+- Encoding: `decodeAs()` is the one decoder: fatal, keeps a second BOM. `readFeedBody` honors the answer's `charset`;
+  with none it decodes UTF-8 non-fatally and sniffs nothing. `markupText()` for XML and HTML: BOM or NUL sniff, then the
+  answer's `charset`, then `XML_ENCODING` / `HTML_CHARSET` in the first `MARKUP_HEAD_BYTES` (comments and scripts cut),
+  then UTF-8.
+
+**Alerts**
+
+- `sendAlertEmail` and `sendDigestEmail` give Resend 10 s. A timeout is a delivery line, as a refusal is, never a throw.
+- `when` is `rows` (default), `added` or `removed`. `ALERT_WHEN` ↔ `whenSpec`. `status` is the verdict, `delivery` what
+  was done. A change condition's first run is a silent baseline. Past `ALERT_ROWS` is an `error` row.
+- A `to` matching `^https?://` goes through `sendAlertUrl` and `safeFetch`: Slack `{text}`, Discord `{content}`, Teams
+  MessageCard (`webhook.office.com`, `*.webhook.office.com`), anything else `{sheet, name, rows}`. A digest over a url
+  is refused. The run row keeps the url's host, never its path. `KEY_SHAPES`' Teams regex matches every host
+  `sendAlertUrl` posts to.
+- Snooze: `snoozed_until` is an ISO timestamp in `data[0]`; one that will not parse is an error run. A snoozed run is
+  decided and recorded with `delivery: snoozed`, after the no-destination check and before the digest branch. `ALERT_OK`
+  admits it, `sendWithinQuota` skips it, and it is `stuck`.
+- Upstream: `upstream: true` in an alert's `data[0]` also makes it due when a feed it reads stores a new row; it sits
+  beside `interval` or `cron` and never replaces them. A good run of an upstream alert records the net-* sheets it read
+  in `alertReads` (`bound(alertReads, RATE_LIMIT_KEYS_MAX)`), with that run's clock, found after its query succeeds:
+  `expandSnippets` then `scanRefs` over its code, then the same over each `query:` ref's live `data[0].code` (a query
+  snippet source too, whose answer `ownerAnswer` reads as the owner), bounded by `checkRefPath`. Charts, tables and
+  other alerts are not followed. `netRow` calls `upstreamChanged(sheet_id, now)` only when a 2xx run inserted its row,
+  never on a repeat, a failure or a 304; `POST /net/:id` calls it when a delivery is stored. `upstreamChanged` moves
+  `alertDue` to the later of now and the last run plus `INTERVAL_MIN_S`, never later than the due time already there. A
+  failed run, or a run without `upstream`, drops the entry. An `upstream` that is not a boolean is an error run. After a
+  restart `alertReads` is empty until each alert's first run, which is immediate because `alertDue` is empty too.
+
+**Outbound**
+
+- `safeFetch` is the one door out. It sends `USER_AGENT` and runs `assertPublicHost()` on the literal and every resolved
+  address. Only a GET follows a redirect. `GET /proxy` reads through `readBody` and refuses past `BODY_CAP`. A DNS
+  not-found is a 400; any other resolver failure is a 502. `holdHost()` writes `hostDue`: the later of the gap and
+  `Retry-After`.
+- Webhooks: `POST /library/:id/webhook` needs a signed `ping` to answer 2xx. `flushWebhooks()` posts one signed `change`
+  per hook per touched document, heard on storage `doc-saved` / `doc-compacted` (the first save after `doc-loaded` is
+  not a change); a net row touches too. Signed with the sheet's `hook` key. A provider-scheme sheet cannot register.
+  Spends `webhooks`. `WEBHOOK_FAILS_MAX` failures disable a hook, which fails `GET /status`. `WEBHOOK_FLUSH_MAX` bounds
+  a flush, cut after a whole document; the rest wait for the next. Owner or editor only.
+- Exports: `GET /export/:id.{csv,json,ndjson,md,ics,xlsx,parquet}` is one route over `EXPORTS`; add a format by adding a
+  row. xlsx: SheetJS 0.20.3 through `npm:@e965/xlsx` (see the `REVIEW:` note above its import), **write only, never
+  read**. `xlsxCell` types by `canonicalType`, `XLSX_FORMATS` per column (a duration as a day fraction under
+  `[h]:mm:ss`, a negative one as text; a `bps` as the percent it equals under `0.00%`; a `ratio` under `General":1"`,
+  which SheetJS's own formatter draws without the `:1`), width bounded by `XLSX_WIDTH_MAX`, dates through `dateMs()` as
+  UTC, a value past `XLSX_CELL_MAX` refused by place and length, the sheet name cut to `XLSX_NAME_MAX`. Parquet:
+  `npm:hyparquet-writer`, built off `named()`. `PARQUET_TYPES` through `canonicalType`; `parquetColumn()` writes a
+  column whole as STRING when any value does not fit. `exportRows()` is the one read both export routes share.
+- Workspace: `GET /library.zip` is every sheet the caller owns (`sheet_usr.role = 'owner'`), less `codex-*` and the
+  computed net-hook sheets, bounded by `USER_SHEETS_MAX`, as one stored zip. A table is `table/<doc_id>.csv`, byte-equal
+  to its `.csv` export, one spend on its own budget. Any other sheet is `<type>/<doc_id>.json`, its `data[0]`, read
+  through `docData` with no spend. `manifest.json` lists `sheet_id`, `name`, `type`, `tags`, `license`, and a table's
+  columns by name and type. Member names are types and doc_ids only. Any refusal from any sheet fails the whole zip.
+  `WORKSPACE_BYTES_MAX` caps it and names the member it stopped at. One `record()` row per sheet, after the zip is
+  built.
+
+**Codex (external databases)**
+
+- A sheet keeps `DSN_KEEP` credentials. `POST /codex-db/:id` inserts and trims. `codexConnect(sheet_id, read)` is the
+  one credential loop, shared by `GET /codex/:id` and its preview. It tries the newest credential first and falls back
+  only when `cannotConnect()` says so (SQLSTATE 08, 28, 3D). The rollover catch wraps the session setup alone (the
+  statement timeout and read-only `SET`s, where postgres.js connects), never `read`. `codexTables(far)` lists each
+  public table with its columns in `ordinal_position` order.
+- Preview: `GET /codex/:id/preview?table=<name>&limit=<n>` answers `{ data: [cols, ...rows] }`, keyed by column name,
+  every column typed `text` as in `GET /codex/:id`. `rateLimit` and `assertSheetAccess` come first, then the type,
+  `table` and `limit` checks, none of which connects. `limit` defaults to `CODEX_PREVIEW_MAX` and is refused outside
+  1..`CODEX_PREVIEW_MAX` or when it is not digits. `table` must match a name `codexTables()` answers exactly; that
+  membership is the injection guard. An unknown name is refused with up to `NAMES_MAX` real names and a `nearest()`
+  suggestion. The statement names the columns and `public.<table>` through the driver's `sql(name)`, never `select *`. A
+  table or column name holding a dot is refused, because the driver splits identifiers on `.`. It is in `AUDITED`. No
+  `scrapsheets-key` reaches `/codex/`.
+- Filters: `where` repeats up to `CODEX_FILTERS_MAX`, as `<column>.<op>.<value>` split on the first two dots, AND-ed.
+  The ops are the keys of `CODEX_OPS`; `isnull` and `notnull` refuse a value. A `where` needs `assertSheetEditor`, and
+  every filter parses before anything connects. Inside `read`, the column must be one of that table's `codexTables()`
+  columns (else up to `NAMES_MAX` names and a `nearest()` suggestion), it goes through `far(column)`, the value is a
+  bound parameter, and the op is a fixed fragment. A far SQLSTATE class 22, 42883, 42804 or 42846 is caught inside
+  `read` and answered 400, so the run is good. The rest of class 42 (permission, a dropped table) stays a failed run.
+- `checkCodexDsn()` refusals never roll over. `canonicalHost()` normalizes the host; `assertPublicHost()` checks it,
+  unless our own database is on loopback.
+- A codex table ref reads through `sheet()`: `assertSheetAccess`, then `assertSheetEditor` on the codex sheet (a viewer
+  gets the 403 of a filtered preview), then `codexRead()`, the one statement `GET /codex/:id/preview` also runs
+  (`codexFilters()` parses the filters for both). It asks for `CODEX_PREVIEW_MAX + 1` rows and refuses 413 when they
+  come back; it never truncates. Two refs to one table with different filters are two reads. The page reads the same ref
+  through `sheets()`'s `codex(url)` door: `GET <API_BASE>/codex/<id>/preview?table=&where=...` under the account's
+  token, each filter decoded and encoded again so the route does not read `+` as a space. The page cannot ask for a row
+  past the cap, so it refuses an answer of `CODEX_PREVIEW_MAX` rows or more. A run that read a codex ref sets
+  `reads.volatile`, so no nested answer over one is cached. A page with no `codex` door refuses by name. The query
+  route's fetch audits a codex ref under its codex sheet id and skips the nearest-sheet rewrite of its refusals.
+- Every attempt, a read by ref included, writes a `codexRun()` row with `meta.rolled_over`; `POLL_OK` grades a rollover
+  failed. No refusal quotes a DSN. A dead connection under `@codex-db:x` is a refusal, never an empty result.
+
+**MCP**
+
+- JSON-RPC 2.0 at `POST /mcp/:id`: `initialize`, `ping`, `tools/list`, `tools/call` (`read_sheet`, `query_sheet`,
+  `list_sheets`, `write_cells`), `resources/list`, `resources/read`, `prompts/list`, `prompts/get`. JWT or one sheet's
+  key.
+- Under a key, the authority stops at that sheet: `mcpSheets` narrows the library, `mcpSheetId` refuses another
+  `sheet_id`, and `query_sheet` refuses an `@ref` out of it on the raw text; `executeSql` runs `assertKeyRefs` again on
+  the expanded text, so a snippet body cannot reach another sheet.
+- `write_cells` writes the way `POST /sheet/:id` does: `assertKeyWrites`, `mcpSheetId`, the table check,
+  `assertSheetEditor` (owner or editor; a viewer share, a purchase and `sheet.public` are refused), every cell checked
+  before one change, `assertRoom` when a cell appends, then `spend(sheet_id, "writes", …)`. A refused call spends
+  nothing. `col` is a column name only. An unknown name is refused with up to `NAMES_MAX` names and a `nearest()`
+  suggestion; a `col` past the handler's length bound gets no suggestion. A sheet with two columns of one name refuses
+  every call, through `named()`.
+- Resources are `sheet://<id>` as `text/csv`, rendered byte for byte like `GET /export/:id.csv`. The one prompt,
+  `describe_sheet`, is built from `describeRows`. Both read the whole sheet through `MCP_WHOLE_SHEET`. An unknown uri is
+  `-32002`; an unknown prompt `-32602`.
+
+**Lineage (`library:lineage`)**
+
+- A codex table ref is one edge per (codex sheet, table), whatever its filters: `depends_on` the codex sheet id,
+  `depends_on_name` the table, `depends_on_type` `codex-db`, `columns` `*` on a `select *`, else `?`.
+- One row per edge (`sheet_id`, `name`, `type`, `depends_on`, `depends_on_name`, `depends_on_type`, `columns`) for every
+  query, alert and chart sheet the caller holds. The code comes from the live document (`data[0].code`, or `chartSql`),
+  never `sheet.row_0`, through `expandSnippets` then `scanRefs`, deduped. Every snippet source, table or query, is an
+  edge with `columns` `expr, name`; one outside the caller's library is the null-`depends_on` row. A query source runs
+  once through `sheet()` to read its bodies: the one place lineage runs a query. Bounded by `USER_SHEETS_MAX` documents
+  and `MAX_QUERY_ROWS` edges. An unloadable document is a row with null `depends_on` and the refusal in `name`.
+- `columns`: the names the statement mentions (`namesIn()`) that exactly one ref holds (`readColumns()`), sorted and
+  comma-joined; `*` when `SELECT_STAR` matches; `?` when a ref's columns cannot be read.
+
+**Money**
+
+- Marketplace: Stripe Checkout, platform side. Connect payouts are not wired. A listing needs a `license` from
+  `LICENSES`. `POST /shop/:sell_id/report` adds one row per account per listing to `net-hook:reports`;
+  `POST /shop/:sell_id/review` is the operator's `keep` or `takedown`; an open report fails `GET /status`.
+- `GET /shop` answers `type` and `tags` and takes `?tags=`, `?name`, `?sell_type`, `?sell_price`.
+
+### Query engine (`src/sql.mjs`)
+
+`planQuery()` runs the pre-engine passes in order.
+
+- Refs: `@type:doc_id` is a sheet; `@type:doc_id.column` is a scalar from a one-row sheet. `scanRefs()` is the one
+  scanner, and it reads expanded text only. `spansOf()` is the one reader of strings (`'` and `"`), comments and quoted
+  names, as AlaSQL lexes them: a ref in a string stays text, a comment is blanked, and a ref in an array or an
+  unterminated comment is still a ref. `checkRefPath` bounds depth and names a cycle; `main.ts` imports it for the
+  alert's upstream walk.
+- Codex refs: `@codex-db:<id>/<table>` is a connected database's table. `?<column>.<op>.<value>&...` after it are the
+  codex filters, AND-ed, up to `CODEX_FILTERS_MAX`. `scanRefs` matches `CODEX_ID` before the generic ref and returns the
+  whole text as the id. `codexRef(id)` splits it (`sheet_id`, `table`, `wheres` left percent-encoded) and is null for
+  every other id. A value spells any character outside `[A-Za-z0-9_.:+-]` as `%XX`, so nothing ends a ref early or
+  reaches the `SHEET('...')` literal. A table name outside `[A-Za-z_][A-Za-z0-9_]*` has no ref form. There is no
+  `.column` cell form. `CODEX_PREVIEW_MAX` lives in `src/sql.mjs`; `main.ts` re-exports it. One run opens at most
+  `CODEX_REFS_MAX` (= `MAX_REF_DEPTH`) distinct codex refs; `loadRefs` refuses more before any fetch, on both hosts. The
+  page refuses a preview answer that is not `{ data: [columns, ...rows] }`, by name.
+- Snippets: `expandSnippets(code, load)` runs before `scanRefs` in every reader of raw query code: `executeSql`,
+  `runSql`, `lineage()` and the alert upstream walk; a new reader calls it first. `using @table:a, @query:b` leads the
+  query (elsewhere it is refused), up to `SNIPPET_SOURCES_MAX` sources (`SNIPPET_DEPTH_MAX`), each a table or a query
+  sheet, each named once; a malformed list is refused as not a list of snippet sources. Each source loads through the
+  engine's own loader, so a query source runs like any ref. Its answer holds text columns `name` and `expr`, validated
+  whole on every use, row by row. A name two sources define is refused naming both. `{{name}}` outside a `'...'` or
+  `"..."` span (backslash escapes) becomes `(expr)`, nested bodies depth first, bounded by `SNIPPET_DEPTH_MAX` and
+  `SNIPPET_EXPANSIONS_MAX`; a cycle reads `{{a}} -> {{b}} -> {{a}}`. Any other `{{` outside a string is refused. An
+  unaliased `{{x}}` column is named by its expanded text. The page cache's `VOLATILE` test reads the expanded text, and
+  every snippet source is in `reads.deps`.
+- Currency: `rejectMixedCurrency()` runs in `planQuery()` after `checkPivot`. It splits each top-level select item on
+  top-level `+` and `-`, strips an alias and bare parentheses, peels `sum`, `avg`, `min`, `max`, `round`, splits what it
+  peeled (a snippet body included) on its own top-level `+` and `-` (`termsOf`, bounded by `SELECT_DEPTH`), and refuses
+  two columns of different currencies (`usd` is `USD`), and a name two loaded sheets type in two currencies when the
+  statement adds it. It reads comparisons the same way, in the top-level where clause, each join's `on` and each `case`
+  (nested ones included): both sides of a comparison, a `+`/`-` inside one, and every `then` and `else` value of one
+  case must share a currency. Each `when` is a where comparison, and a `case x when y` operand is compared with each
+  `y`. Parenthesised groups, `not`, `between`, `in` lists and `like` are read. The refusal names both columns and says
+  "the select list", "the where clause", "a case" or "a join's on". A literal, a scalar multiple, `coalesce`, a
+  subquery's own where or on, `having`, and a case inside a select-list sum pass; it is textual. A name two sheets type
+  in two currencies is refused in those clauses only beside a second term. Sums are IEEE doubles: n additions err by at
+  most (n-1)·2^-53 of the largest partial sum; keep amounts under 2^53 cents. `convert(amount, from, to, rate)` answers
+  amount * rate in both hosts, null for a blank amount; it refuses a code that is not three capitals, a rate that is not
+  positive and finite, and an amount that is not a finite number. AlaSQL reserves `convert(`, so `rewriteConvert()` in
+  `planQuery()` writes it `[convert](` outside strings, and AlaSQL's own `CONVERT` cast is unreachable.
+  `rejectMixedCurrency` types a `convert(...)` term by its literal `to` (else untyped) and refuses a bare column amount
+  whose currency differs from a literal `from`.
+- `rewriteExtremes()` runs first. It aims `min(x)` / `max(x)` at `min_text` / `max_text` when `x` is a bare column every
+  loaded sheet types as one of `TEXT_TYPES`. It skips a windowed call, an expression, a name typed two ways, and a name
+  the query aliases. `MAX_EXTREMES` bounds the calls.
+- Windows: `rewriteWindows()` lifts each `over (…)` from the top-level select list; `applyWindows()` computes it over
+  the returned rows. `qualify` rides the same pass. A window that is not its own select item is refused.
+- Decomposition: `trend`, `seasonal`, `deseasonalized` (the `DECOMPOSE` list) take `(y, period)`. `decompose()` answers
+  a partition once, cached in `decomposed`. A blank y is a null. Refused: period not a whole number ≥ 2, fewer than two
+  cycles, an uncovered phase. Not a forecast: nothing adds a row.
+- Unpivot is ours; pivot is AlaSQL's, guarded by `checkPivot()`.
+- `describe @ref` and `explain <query>` are intercepted before the engine. `timed()` wraps the stages for `explain`.
+- Generated names are quoted: `chartIdent(owner, name)` answers `[name]` and refuses a name that is not an identifier.
+  `bare()` is the one place a bracket comes off. `rewriteUnpivot` holds its names to the same identifier shape.
+- `namesIn()` answers the identifiers a statement mentions, with literals, refs and the statement's own aliases
+  (everywhere spelled) blanked first. `x as x` stays. `KEYWORD` is the one list of non-column bare words; a bracketed
+  name is exempt. `MAX_NAMES` bounds the count.
+- `cohortSql({ source, date, key, value, grain })` writes a cohort table once, at creation, as an ordinary query's
+  `code`. `grain` is a key of `COHORT_LABEL`. No input may collide with an output name or with another input.
+- `rfmSql({ source, date, key, value, buckets })` writes a score table the same way: one row per key with `last_seen`,
+  `orders`, the summed value under its own name, and `r`, `f`, `m`, each a separate top-level `ntile(buckets)` item. The
+  highest bucket is the best. Recency orders by `last_seen`, never `now()`. It is quantile scoring, not clustering.
+  `buckets` runs from 2 to `RFM_BUCKETS_MAX`. `writtenFrom()` is the one source check for `chartSql`, `cohortSql`,
+  `rfmSql` and `kmeansSql`; `refuseTaken()` is the collision check for the last three.
+- `kmeansSql({ source, key, columns, k })` writes a segment table the same way: every source row's key and `columns`,
+  plus `kmeans_assign(m.centroids, …) as segment`, crossed with one `kmeans(k, array(c1), …)` over the source, ordered
+  by `segment`, then the key. `k` runs from 2 to `KMEANS_K_MAX`, and `columns` holds 1 to `KMEANS_DIMS` names. Refused:
+  a key or a column spelled `segment`, and a column that repeats the key or another column. The statement scales
+  nothing.
+- Types: `COLUMN_TYPES`, `knownType()` (the `enum:` and `multi:` families by prefix, with no `COLUMN_TYPES` row and no
+  boundary copy). A `multi:a,b` cell is a JSON array of its options, null when blank, `[]` allowed; `multiOptions()`
+  splits and trims, `knownType()` needs a non-empty list with no repeats, and `checkColumnTypes()` refuses a non-array,
+  a pick outside the list and a pick twice. `POST /sheet/:id` and `write_cells` take an array only under a multi column.
+  `has_pick(cell, pick)` answers whether an array cell (or its JSON text) holds the pick, null for a null cell; it
+  refuses any other cell and a pick that is not text. Exports write an array as `String(array)`; json and ndjson keep
+  it. `checkColumnTypes()` is where a cell becomes its column's type. A `duration` cell holds seconds; in a duration
+  column the function also reads `h:mm` and `h:mm:ss`. `selectTypes()` and `WINDOW_TYPES` type a result off its select
+  item.
+- Business days: `weekday()` is the one definition, Monday to Friday in UTC, holidays included; `business_days()` counts
+  through it. `nthWeekday(year, month, n)` answers the day of the nth weekday, from the end when n is negative, or null
+  when the month holds fewer. `nextDue()` in `main.ts` is its only caller.
+- Fits: `fit_exponential()`, `fit_power()` through `curve()`. `fit_hyperbolic()` is Arps decline by Levenberg-Marquardt,
+  bounded by `HYPERBOLIC_STEPS` and `HYPERBOLIC_POINTS`, `b` in `(0, B_MAX]`.
+- Regression: `ols(array(y), array(x1), …)` → `[b0, b1, …]`; `ols_predict(coefs, …)`. `logit` / `logit_predict` reweight
+  the same equations, bounded by `LOGIT_STEPS`, `y` all 0 or 1, separation refused through `LOGIT_FIT`. `gauss()` is the
+  shared solver and names the dependent column. `design()` is the one validator (`OLS_POINTS`, `OLS_TERMS`,
+  `OLS_SINGULAR`).
+- Clusters: `kmeans(k, array(x1), …)` → k centroids sorted by coordinate; `kmeans_assign(centroids, x1, …)` → the
+  1-based nearest, lowest index on a tie. Raw Euclidean distance: the author scales the inputs. Start points are
+  k-means++ off `seedOf()` and `mulberry32`; Lloyd's passes stop when no point moves and no cluster is empty, bounded by
+  `KMEANS_STEPS`. Its bounds are its own: `KMEANS_POINTS`, and `KMEANS_K_MAX` and `KMEANS_DIMS`, which it shares with
+  `kmeansSql`. Refused: fewer than k distinct points, a spread that is not finite, and in `kmeans_assign` a point whose
+  distance to every centroid overflows. `closest()` is the one distance for both.
+- Samplers: `sample_uniform`, `sample_normal`, `sample_triangular`, read back by `percentile()`. Never `Math.random`:
+  each call seeds mulberry32 from an FNV-1a hash of the whole call. A non-finite draw is refused.
+- Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; a
+  `series()` counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its
+  synonyms, one `date_add()` or `date_trunc()` of either). A subquery in a from clause (after `from`, `join` or a
+  from-clause `,`) is one row to the product around it when a `SHEET()` or a `series()` sits in its own top-level from
+  clause, it has no top-level `group by`, `union`, `except` or `intersect`, and every select item holds an `AGGREGATES`
+  call, no `over`, and no name `namesIn()` reads outside the calls; every ref inside it multiplies into its own product,
+  checked on its own. `AGGREGATES` is AlaSQL's grammar aggregators plus every `alasql.aggr` key after `register()`;
+  `examples_test.ts` holds it a superset of both engines'. `checkResultColumns()` turns a silent undefined column into
+  an error; `nearest()` backs every "did you mean".
+- AlaSQL gotchas: a `group by` expression sees an empty row, so bin in a subquery first. A throw inside a from-clause
+  subquery is discarded; `formatQueryError()` restores it. `min()` / `max()` drop text. `total`, `store` and `class`
+  will not parse bare. A `min()` or `max()` of two or more arguments is the scalar, not the aggregate. Never patch
+  `src/alasql.mjs`; `deno task vendor` rebuilds it.
+
+### Frontend (`src/Main.elm`, `src/index.html`)
+
+**Structure**
+
+- `update` is one exhaustive `case` with no wildcard. Long branches: `updateDocMsg`, `updateKeyDown`, `updatePaste`,
+  `updateShareLoad`.
+- `Doc`: `Library`, `Shop`, `Tab`, `Query`, `NetHook`, `NetHttp`, `Alert`, `Chart`, `Dashboard`, `NetSocket`,
+  `Codex typ` (every `codex-*`). `portal` and `template` decode to `Unviewable typ`; replace that branch in `docDecoder`
+  to give one a view. `unviewable` is the message: no query reads one on either host, so it names the door that does.
+- Flags: `{ api, tutorial }`. A missing `api` goes to `model.error`.
+- `updateDocMsg` refuses every `DocMsg` on the library, so library verbs (`TrashSelected`, `TagSelected`,
+  `FolderSelected`, `ShareSelected`) are top-level `Msg`s. They read ids through `librarySelection` (drawn order, over
+  `libraryIdAtRow`). The first three fan out one `updateLibrary` each; `ShareSelected` sends one `shareMany`.
+
+**Library**
+
+- `library()` in `src/page.mjs` merges this browser's store under everything bundled. `seen`, `trashed`, `starred` and
+  `folder` overlay a system entry when truthy; `tags` merges, bundled first. `updateLibrary` is the one port that writes
+  them; a caller writes `{ noLibraryPatch | field = … }`. `Library.set` drops a null field from the patch.
+- Trash is undoable and asks nothing; `deleteDoc` purges and calls `Views.drop`. A trashed sheet leaves the table, the
+  demo strip and the palette. `model.trash` swaps the last column.
+- `Star` is a `Type` with no `columnTypes` entry; its cell carries `{id, on}`. Starred sheets sort first only while
+  `sheet.sort` is empty.
+- A tag goes on many sheets from the strip: `sheet.tag`, `TagInput`, `onEnter TagSelected`. It is added, trimmed, never
+  lowercased. Refused: empty, holds a comma.
+- A folder is one flat string per sheet, in this browser's store only: no server field, not in `library.zip`. Many
+  sheets move from the strip: `sheet.folder`, `FolderInput`, `onEnter FolderSelected`. The name is trimmed and written
+  over the old one. The strip refuses an empty name; the strip and the `folder` cell both refuse a comma. Blanking the
+  cell writes `""`, never null. Search matches the folder. `SheetInfo.folder` reads a non-string as `""`.
+- Many sheets are shared with one person from the strip: `sheet.shareTo` (`type=email`, `aria-label` `share with`),
+  `sheet.shareRole` (the `share as` select: viewer, editor, owner), `onEnter ShareSelected`. `ShareSelected` refuses an
+  address with no `@` and an empty selection, then sends `shareMany { ids, email, role }`. `index.html` runs
+  `shareMany(ids, send, shelf)` from `src/page.mjs` and answers `sharedMany { ids, email, shared, refused }`.
+  `shareMany` throws past `SHARE_MANY_MAX`, refuses a sheet `shelf` holds a document for without sending it, sends the
+  first other id alone and stops there on a 400 or 404, then sends the rest `SHARE_MANY_AT_ONCE` at a time, keeping
+  every refusal in `ids` order. `send` is `POST /library/:id/share` through `API_BASE`. `SharedMany` writes a full
+  success to `sheet.shareNote` (`role="status"`) and anything refused to `model.error` as one line naming each sheet by
+  its library name.
+- Search reads only what a cell draws: `spec`'s `drawsText` is false for `Star`, `Thumb`, `Trash`, `Restore`, `Delete`
+  and `Create`, and `matchesSearch` takes the columns. A `NULL` cell matches nothing. A thumb's `names` (from
+  `docThumb`, the first `THUMB_NAMES_MAX` column names, `[]` off a table) match through `thumbNames`, in the library and
+  the palette. A thumb stored before `names` reads as `[]` until its sheet is next opened.
+- Freshness: `index.html` reads `library:freshness` into `freshnessLoaded`. The column shows only when the answer is
+  non-empty.
+
+**Queries and the editor**
+
+- `sheets(alasql, shelf, find, heads)` in `src/page.mjs` runs cross-sheet queries in the page. A nested `@query:` answer
+  is cached; the open query is not. With `heads(doc_id)`, the `fetch` runSql passes to `loadRefs` keeps each nested
+  answer in one map keyed by `[sheet id, code]`, beside `deps` (every sheet id the run read, nested runs included, with
+  the first heads it read) and `depth` (the longest ref chain below it). A shelf document's heads are `"bundled"`. A hit
+  reads every dep's heads again, and any difference is a miss. A hit is served only while the path above plus its
+  `depth` stays under `MAX_REF_DEPTH`. `VOLATILE` tests the raw text with string literals blanked, and a statement it
+  matches is never cached, nor is a query that reads through one, nor a refusal. `QUERY_CACHE_MAX` bounds the map. With
+  no `heads`, nothing is cached. `index.html` passes the ready handle's `heads().join()`.
+- A run is typed and checked against the sheets it read alone, as on the server: `runSql` answers their column names as
+  `known`. Runs can overlap, so `queryDoc` drops an answer or a refusal older than the last one that landed, or for a
+  sheet no longer open.
+- The open query follows what it read. `queryDoc` passes `runSql` its own `reads`. After every run, a refused one
+  included, `follow(id, reads.deps)` puts `refresh` on the `change` of each handle that is neither the open sheet nor a
+  shelf document, after `unfollow` takes the last run's off. `follow` calls `refresh` at once when a followed handle's
+  heads already differ from the ones the run read. `refresh` asks `lastRun.data` again through `queryDoc`'s debounce,
+  past `runQuery`'s same-question skip, and the heads check re-runs only what sits under the change. A run that ends
+  after its sheet closed follows nothing. Past `FOLLOW_MAX` (`src/page.mjs`) nothing is followed, and the refusal
+  reaches `docErrored` after the answer lands. `selectDoc` takes off `watched` and the followed set before either early
+  return, so the library and the shop listen to nothing.
+- Every request in `index.html` goes through its own `fetch`, which shadows the browser's and stops at `FETCH_MS`.
+- `changeId` and `selectDoc` count `navigation`, so a find that answers after the page moved on draws nothing.
+  `closeLive` stops the open sheet's socket, poll and retry timers; `left` restarts them when the reader comes back
+  before the next sheet was found.
+- The editor draws the code as the textarea's child text, never `A.value`. A peer's code reaches a typed editor through
+  the glue's `onChange`, only while the editor still shows the code from before the change (`shownCode`).
+- Completion: `completionTrigger`, `completionRef`, `completionAt`. Columns come through the `columnsFor` /
+  `columnsLoaded` port, answered by running `describe @<ref>` in the page. A failed ref logs by name and caches an empty
+  answer. `ColumnsLoad` recomputes the open list. The dropdown is `id="complete"`. A `{{` with no `}}` and no space
+  after it is a snippet trigger (`snippetTrigger`), outside a quoted string only, and wins over `@`. `usingRefs` reads
+  the sources off the text before the cursor, each once; each is asked through `columnsFor` with the ref prefixed `{{`,
+  and the glue answers `select name from @ref` under that key. Picking a name inserts the rest and `}}`. A source that
+  cannot be read, or a name that is not text, logs by name and offers nothing.
+
+**Table**
+
+- Multi-sort, hide (`skipHidden`), resize, reorder, pin, row insert / duplicate / fill-down, find/replace, undo/redo,
+  palette (Ctrl/⌘+K), shortcuts (Ctrl/⌘+/). `shortcutGroups` carries each key's `Msg`, and `paletteCommands` reads it.
+- The palette opens with nothing selected (`selected = -1`). `paletteRows` adds "subscribe to this sheet" (logged in,
+  over a table, query, net-http or net-hook), "build a cohort table" (a date and a key column known), "score this
+  sheet's customers (RFM)" (a date, a key and a money column known, `usd` or `money:XXX`) and "segment this sheet
+  (k-means)" (a key and at least two other `numericColumn`s known, `k` 3) ahead of `paletteCommands`. The last three
+  read the same guesses and go through one `draft`. `newDoc` turns `data[0].cohort`, `.rfm` or `.kmeans` into `code`,
+  and a `kmeans` draft keeps the first `KMEANS_DIMS` columns.
+- Export chips link to `/export/<id>.<format>` for csv and xlsx.
+- `arrangeControls` decides where the arrangement is offered: table, query, library, shop.
+- The arrangement (sort/`rank`, `filter`, `hidden`, `pinned`, `width`, `decimals`, `format`, `shade`) lives on the
+  columns: `tableHome` (position in `data[0]`) or `queryHome` (under `view`, by name), picked by `arrangeable`.
+  `viewDecoder` reads it; `arrange` writes the diff against `sheet.storedView`, outside undo. Typed fields reach the
+  document when the panel closes; selects write on click. An unreadable field is no arrangement, never an error.
+  `pruneView` is table only. `colViewFields` is `D.map8` plus `andThen` for `shade`.
+- `arrangeDoc` writes the document first and the browser store last, and never drops a batch. When the document cannot
+  hold the arrangement (bundled, or the server refused a write), `Views` keeps it under `scrapsheets-views`, held by
+  `col.key`, merged back in `selectDoc` through `foldView` / `mergeView`. A `sync` frame covering the written head calls
+  `Views.drop`. `decodeHeads` bridges base58 and hex heads.
+- Reorder is one `move` patch through `changeDoc`, undoable, refused for a viewer; `dropOf` builds a drop's, `nudgeOf`
+  an Alt+Shift+arrow's (checked in `updateKeyDown`'s arrow `case` ahead of Shift-expand, never under an open palette,
+  shortcut sheet, settings, import preview, delete confirm or held rename). A block moves by moving its neighbour to its
+  far side; a column's neighbour is the nearest one not hidden. `nudgeOf` refuses by name: a row move off
+  `inDocumentOrder`, a row outside the data rows, either end, a sheet that is not a `Tab`. A row handle shows only while
+  `inDocumentOrder`. `pinLeft` sums sticky widths, column 0 included.
+- `cellValue` is the one door from typed text to a data cell: a `Multi` splits on commas, trims and drops empties, blank
+  is null, every other type is the text. `cellRefusal` names a bad pick, and nothing is written. The data-cell
+  `SheetWrite`, clear, paste and find/replace go through both; fill-down repeats the raw array; `cleanable` hides the
+  cleaning verbs on a `Multi` column. `ClipboardCopy` copies a null cell as empty text, and `editSeed` opens a blank
+  `Multi` cell's editor empty.
+- Money: `Money String` draws `EUR 1,234.50`, sign first (`-EUR 12.00`), through `currency`, which `usd` shares. The
+  places are the code's minor unit through `minorDigits` (`JPY 1,234`, `KWD 1.500`); a `decimals` setting wins. It is in
+  `numericColumn`, the stats row and `columnTotal`. The type row takes `money:EUR` through `knownTypeName`, as it takes
+  `enum:`. xlsx writes the code's digits (`"JPY "#,##0`), parquet DOUBLE, OpenAPI a number.
+- Column check: `Col.check` is read by the lenient `checkDecoder`. The column panel of a `Tab` offers `required`,
+  `unique`, and `min` / `max` on a numeric column. `ColumnCheck` parses the field through `setCheck` and sends
+  `checkColumn { id, key, check }`; it writes nothing yet. The glue answers `checkLoaded` from
+  `checkAnswer(id, key, check, data)` in `src/page.mjs`, read off the open handle or, for a bundled sheet, its library
+  document. That runs `checkConstraints` over the proposed column and every row, so a rule the rows already break is
+  refused. An empty check is no check. A rule on a column whose name another column shares is refused; clearing one is
+  not. The answer is `{ id, key, check }`, or the same with `error`, which goes to `model.error`; an `error` that is not
+  text is refused as unreadable. `CheckLoad` holds no state: an answer for a sheet not open, or a key no longer in the
+  table, writes nothing. Else it finds the column by key and writes one `[0, x, "check"]` patch through `changeDoc` (a
+  `del` for `noCheck`), with one `UndoEntry` whose backward restores the previous check. After `changeDoc` writes a
+  batch to a synced table, the glue runs `editAdvice` (`src/page.mjs`) over the rows the batch touched and sends a
+  refusal through `docErrored`. It is advice: the write stays. A header patch touches no row; a checked column with a
+  twin name shows the shared-name refusal on every edit.
+- Multi edit: an open `Multi` cell draws one checkbox per option beside the text input (`aria-label` the option). A
+  click rewrites the text through `InputChange CellWrite`; Enter or blur commits through `SheetWrite`, so `cellValue`,
+  `cellRefusal`, undo and the viewer refusal apply. A mousedown on the boxes is default-prevented so the input keeps
+  focus. Unchecking the last box writes null. The import preview's select offers a guessed `multi:` spelling.
+- Subtotals: `sheet.subtotal` (a column key, model only, `Nothing` on every `selectDoc`) is set by the "subtotal by this
+  column" button in a Tab's column panel (`ColumnSubtotal`; again on the same column clears it; `aria-pressed`).
+  `viewTableFooter` draws one `tr.subtotal` per group under the totals row, from `subtotalGroups` over the drawn rows:
+  the group's raw value in the grouping column (a blank is `(blank)`), each `columnTotal` column through `formatNumber`,
+  other cells empty, groups in first-seen order. Past `subtotalGroupsMax` one row says `N more groups`. A key no column
+  holds draws nothing. Each `tr.subtotal` is `role="button"` with `tabindex=0` and `aria-expanded`; a click or Enter
+  (stopped at the row) sends `SubtotalToggle value`, which toggles the group's `groupValue` (the raw text, `""` for the
+  blank group, so a literal `(blank)` text is its own group) in `sheet.collapsed` (model only; cleared by
+  `ColumnSubtotal` and on every `selectDoc`). `filterAndSortIndexed` drops a collapsed group's rows through
+  `subtotalCol`, so the body, `tableBounds`, `displayYToDocY` and `undrawnRows` treat them as undrawn, like a filter.
+  The totals row and the subtotal rows read the rows with `collapsed` emptied. The filter bar and the footer count rows
+  with collapse ignored (`unfolded` in `view`). The blank group draws `(blank)` in `em.blank`; a literal `(blank)` draws
+  plain.
+- Fill-down: `fillSeries` continues dates (`justinmimbs/date`, stepped off the last seed), numbers and trailing digits,
+  else repeats. `parseDay` decides a date. `blankCell` decides blank. `seriesEncoder` writes by column type.
+- Resize from the keyboard: the header `.grip` is a focusable `separator` with `aria-valuenow` when the column has a
+  width. Its own `keydown` (arrows only, stopped) sends `ColumnResizeStep`, model only, floored at `minColWidth`; its
+  `keyup` sends `ColumnResizeEnd`, so one `arrange` per press or held run.
+- Keyboard follow: a keyboard move of the focus cell (`sheet.select.b`) goes through `follow`: the arrows, Tab, Home/End
+  and Ctrl+Home/End through `jump`, Shift+arrows, Alt+Shift nudges, `EditCommitMove`, `FindNext`, `FindPrev`, and
+  `FindTextChange` when it selects a match. A click, Ctrl+A and a replace never follow. No follow runs under an open
+  palette, shortcut sheet, settings, import preview, delete confirm or held edit; the selection still moves there. The
+  scroll box is `#table-scroll`. `followIds` puts each id on at most one cell: `focus-cell`; `focus-head`, the header
+  cell above a focus below the header; `focus-pin`, the last sticky column before a scrolling focus column. A hidden
+  focus column gets no ids. `Dom.setViewportOf` writes what `followScroll box cover cell` answers: `Nothing` when the
+  cell is in view, else the smallest scroll; a cell longer than the room aligns its top-left. The covers are where the
+  sticky parts stick: the header's height less 1px, and the pin's `pinLeft` plus its measured width. `Followed` drops
+  `NotFound "focus-cell"` (a view with no table, an undrawn row) and sends any other to `model.error`.
+- A write reaches only a drawn row. `displayYToDocY` answers `Maybe Int`: `Nothing` for y < 1 and past the drawn rows.
+  `tableBounds` bounds y by the drawn rows and `clampIndex` floors y at 1 when nothing is drawn, so the keyboard stops
+  at the last drawn row. A selection can still rest on an undrawn row after the rows change under it; there a keystroke
+  and Enter refuse, `updateDocMsg` collects `undrawn` (no wildcard: a new `DocMsg` names its display rows there), and
+  `replaceMatches` checks its matches. Any undrawn row refuses the whole edit through `undrawnRows`, with nothing
+  written. `rowSplices` takes `(Int -> Maybe Int)`. Paste appends past the drawn rows, and one undo takes it all back.
+- Rename and delete warning: in `updateDocMsg`'s Tab tail, after every refusal, `atRisk` names the columns a header
+  rename (`SheetWrite` at y = 0, name changed) or `SheetColumnDelete` takes away, and a promote (see Presence and
+  promote) names the source's columns the fork's answer lacks. A non-empty list holds the change in `model.pending`
+  (`edit : Held`, `Edit` of a `DocMsg` or `Promote`; `about` is the sheet whose dependents are asked) and sends
+  `lineageFor about`. `loadLineage` in `index.html` reads `GET /library/lineage` whole and answers `lineageLoaded` with
+  `{ id, rows }` or `{ id, error }`; logged out, a bundled sheet, a non-2xx, a throw and its timeout are an `error`.
+  `LineageLoad` matches `held.about` and ignores an answer unless the stage is `Asking`. `dependents` keeps rows whose
+  `depends_on` is this sheet and whose `columns` names a held column between separators, or is `*` or `?`. None:
+  `confirmPending` writes at once. Otherwise `viewPending` names each dependent and why (a held promote reads "Promoting
+  this fork, which drops ..."); an `error` is the unknown state and says why. `PendingConfirm` replays the edit through
+  `updateDocMsg` under `Confirmed`, which refuses if the held names moved ("Expected the held change to land on ...").
+  `PendingCancel`, Escape, `closeModals`, and `UrlChange` to another sheet or `#settings` drop it unwritten, a held
+  promote at either stage. A second rename, delete or promote while one is held, or over the import preview, the delete
+  confirm or the history, is refused with an error on the banner.
+- Cleaning, in the column panel behind `movable`: trim, UPPER, lower, drop blank rows, split, near-duplicates.
+  `SheetRowsDedupe` is in the palette. Helpers: `cellRewrites()`, `blankRows()`, `duplicateRows()` (signs a row by its
+  cells), `rowDeletions()`. They read every document row and reach a table only.
+- Split: `sheet.splitOn` via `ColumnSplitInput`, never the document. `SheetColumnSplit key delimiter` → `columnSplit()`:
+  new text columns `<name> 1..n` keyed by `freshColKey`, the one key rule for a new column (push, paste, split); undo is
+  `del`s then one `splice`. Refused with nothing written: empty delimiter, unknown key, no text cell, no match, past
+  `maxSplitColumns`, `nameClash`.
+- Near-duplicates: `sheet.near` via `ColumnNearInput`. `nearDuplicates` buckets by `soundex`, scores by `similarity`,
+  compares against rows that stay. Bounded by `maxFuzzyPairs` and `maxFuzzyRows`. Answers a `Result`; the preview reads
+  `sheet.doc` and counts unreadable rows.
+- Shade: `Shade` is `Scale`, `Bars` or `Arrows`; `shadeSpec` is the table, `shade` the lenient reader. Gated by
+  `numericColumn` in the panel and again where `columnExtent` is built. Extent is over the drawn rows. Drawn as
+  `div.shade` inside the `td`. `Arrows` writes its glyph (▲ top third, ▬ middle or no spread, ▼ bottom third) to
+  `data-icon`; `style.css` draws and colours it, so the cell's text stays its value.
+- `formatNumber` is the one place a number becomes text: cell, stats row, totals row. `positional` guards non-digit
+  values. `digitsOf`, `fixed`, `groupWhole`, `scientific`, `maxDecimals`. `NumberFormat` / `formatSpec` / `numberFormat`
+  are the format list and reader. A format lands on top of the type, except on `Duration`: it draws `h:mm`, adds `:ss`
+  when the seconds are not whole minutes, and ignores `decimals` and `format`, which its column panel does not offer.
+  `Ratio` stores the plain number and draws `:1` after its digits. `Bps` stores the fraction, as `Percentage` does, and
+  draws it times 10000 with `bp`. On both, `decimals` counts the digits drawn and `format` lands on top. The stats row
+  and the totals row leave out `Percentage`, `Ratio` and `Bps`. Nothing parses `1.5:1` or `125 bp` on write.
+- A `json` cell holding a number list draws a sparkline: `sparkValues`, `sparkMax`, `viewSpark` (shared with
+  `viewThumb`).
+
+**Sheets with settings**
+
+- Net-http: `page_by`, `page_param`, `page_path`, `mode`, `key`, `rows_path`, `cron`, `timezone`, `business_day` sit in
+  `data[0]` through `optionalField`. `pageForm` and `storeForm` are the tables of what each mode takes. `pageByDecoder`
+  and `netModeDecoder` refuse unknown modes; the free-text fields are not checked. The branch is `D.map3` over two
+  `D.map7`s and `business_day`, read as `Maybe Int`.
+- Pre-flight: `preflight { id, url, headers, method, body }` → `POST /library/:id/preflight` → `preflightLoaded`,
+  matched by id, drawn by `viewPreflight`.
+- History: the `history` chip in `viewToolbar` on a `Tab` that is not `system` → `HistoryOpen` → `historyLoad id` →
+  `getHistory(doc)` off the open handle, newest first, the newest `HISTORY_MAX` decoded through `.change` →
+  `historyLoaded { versions: [{ hash, time, actor, seq, message, name }], left }` → `HistoryPick hash` →
+  `historyView { id, hash }` → `view(doc, [hash]).data` → `historyShown { hash, columns, rows }`. Both answers are
+  matched by id, and a view also by hash. The past lives in `model.history`, never `sheet`. `updateHistory` is the one
+  `HistoryMsg` case. `viewHistory` draws a plain `table#past` of text cells through `viewModal`; a `time` of 0 draws
+  `change <seq>`. While it is up, `updateKeyDown` answers Escape alone and `ClipboardPaste` does nothing. Under any
+  other panel, `covered` refuses paste and every key but Escape, the arrows (they move the selection, never a row or
+  column) and the keys that open or close a panel. The glue's refusals ride `catchy` to `model.error`, and `viewHistory`
+  draws `viewError` too, because the scrim covers the banner. Under the restore button, `markRows` compares the picked
+  past rows with the open `Tab`'s live rows (`sheet.doc`) by document row position and column position, and
+  `viewHistory` draws `table#past` from it. A cell that differs gets `td.changed`. A live row the version lacks is drawn
+  from today's cells as `tr.added`. A version row the sheet lacks is `tr.removed`. `p#past-summary` reads
+  `N cells changed, A rows added, R rows removed`. The compare is by column name, since `historyShown` carries names and
+  no keys. When the names differ from the live ones, the table is unmarked, there are no counts, and the line is
+  `rollbackPatches`' wording (`Expected the version's columns to match today's. ...`, or
+  `the same columns in another order`). A sheet that is not a `Tab` gets the unmarked table and no line. A cell compares
+  as `cellText` reads it, so a null and a blank are equal. `style.css` draws the three classes under `#past`.
+- Version names: `name` comes from `Stored` key `versions`, `{ sheet id: { hash: name } }`, this browser only, like
+  folders; a stored name that is not text reads as none. Named versions list first. The picked version's input
+  (`aria-label` `name this version`) sends `HistoryNameSave` on Enter: trimmed, refused past `versionNameMax` UTF-16
+  units, else `nameVersion { id, hash, name }`; an empty name deletes it.
+- Restore: the picked version's `restore these rows` chip sends `historyRestore { id, hash }`. The glue answers
+  `historyRestorable { id, data: { hash, forward, backward } }`, `forward = rollbackPatches(now, past)` and `backward`
+  the reverse. `HistoryRestorable`, matched by id and hash, writes `forward` through one `changeDoc`, pushes one
+  `UndoEntry`, and closes the history. `rollbackPatches` (`src/page.mjs`) writes rows only, never `data[0]`: one `set`
+  or `del` per differing cell at `[document row, column key]`, then at most one tail `splice`. It refuses differing
+  column keys (each named, added or removed), more than `ROLLBACK_PATCHES_MAX` cell changes (a row with no cells counts
+  one), and rows equal to today's.
+- Run now and pause: a `paused` checkbox, `runNow` / `runLoaded`. `runLine` picks the shape by the row's `method`.
+- Schedule: `NetCron`, `NetTimezone` and `NetBusinessDay` write `cron`, `timezone` and `business_day` through
+  `changeDoc` on net-http and alert alike, beside `NetInterval`, with `aria-label` `cron schedule`, `cron timezone` and
+  `business day of the month`. A blank business day is a `del`; one that is not a whole number goes to `model.error`.
+  The page checks no range and no pattern. The alert's `upstream` checkbox (`aria-label`
+  `run when a feed it reads changes`) writes through `InputChange AlertUpstream`. The alert branch is `D.map5` over a
+  `D.map7`, `cron`, `timezone`, `business_day` and `upstream`.
+- Alert snooze: `snoozedUntil`, `isoStamp`; stamps compare as text.
+- Import: `CsvImportFile` / `importCsv`, or a drop of exactly one `.csv` file, both into `uploadCsv` →
+  `POST /import/preview` → `importPreviewed` → `viewImport` → `ImportConfirm` → `POST /import/csv`. `rememberedTypes`
+  under `scrapsheets-imports` keeps types by header. `parseCsv` in `Main.elm` is the clipboard, not import.
+
+**Codex**
+
+- A codex id is no automerge document: `changeId` skips `repo.find` for a `codex-` id, and `selectDoc` hands Elm a doc
+  of `{ type }`, so a boot selects a codex twice. `DocSelect` sets `model.codex` (`id`, `tables`, `picked`) and sends
+  `codexLoad`; a `DocSelect` of the codex already open keeps its tables, pick and rows and sends nothing. `CodexRefresh`
+  (the "refresh" chip) asks again. Nothing polls: each list read opens a far connection and writes a `codexRun` row.
+- `loadCodex` answers `codexLoaded` with `{ id, tables }` or `{ id, error }` on every path, logged out included, matched
+  by id. `codexTablesDecoder` reads both server shapes through `tableDecoder` by column name.
+- `viewCodex` lists `button.chip.codex-table` ("name · N columns", a `title` of each column and type, `aria-pressed` on
+  the pick). `CodexPick` acts only on codex-db and sends `codexPreview { id, table, filters, apply }`; `index.html` GETs
+  `/codex/<id>/preview?table=` with no `limit`, one `where=` per filter, and answers through `docQueried`. A pick's
+  refusal answers `codexLoaded { id, error }` and clears the pick; an apply's (`CodexFilterApply` or Enter, any filter
+  count) goes to `docErrored` and keeps the pick, the filters and the rows. `previewing` lets only the newest preview
+  land, and `selectDoc` drops it for another sheet. `resolveTable` says what the grid waits on. codex-scrapsheets lists
+  its tables with the buttons disabled.
+- Filters: `viewCodexFilters` draws one row per `CodexFilter` (`column`, `op`, `value`) under a picked codex-db table: a
+  column select, an op select over `codexOps`, a value input (none for `isnull` and `notnull`), `remove filter`; then
+  `add filter` (up to `codexFiltersMax`) and `apply filters`. Only `CodexFilterApply` and Enter in a value input send,
+  because every preview opens a far connection and writes an audit row. A pick, a refresh and a reopen clear the
+  filters. Every reader sees the row; a viewer's apply gets the server's 403.
+
+**Presence and promote**
+
+- Presence: `selectDoc` starts a `Presence` on a handle that has `broadcast`, with `{ colour }`, a random `#rrggbb` per
+  open that the sync server overwrites with a stable per-`usr_id` colour for a signed-in account; heartbeat 15 s, peer
+  ttl 45 s. The focus cell rides the same Presence as channel `cell`: `updateCell` (the wrapper `main` runs over
+  `update`) sends the `focusCell` port when `sheet.select.b` changes, and the glue broadcasts `{x,y}` (null when a
+  corner is negative) at most once per `PRESENCE_CELL_MS` with a trailing send. Its `snapshot`, `update`, `goodbye` and
+  `pruning` send `peersChanged { id, data }`, data `[{ colour, name, cell }]` of the other tabs, name and cell null when
+  absent, sorted by colour. `selectDoc` stops it, clears the cell timer, and sends `{ id: "", data: [] }` before either
+  early return. A bundled sheet and a codex have no `broadcast`. `PeersLoad` ignores another sheet's id and reads peers
+  through `peersFrom`, a `Result String (List Peer)`: a value that is not a list goes to `model.error`; a peer with a
+  colour other than `#` plus six lowercase hex digits is dropped; `name` is text cut to `peerNameMax`, else ""; `cell`
+  is two non-negative whole numbers, else none; then `peersMax`. `viewPeers` ends `viewToolbar`: `role=status`, one
+  `span.peer` per peer (colour background, `title` the name), the text `N here`, then one `span.peer-name` per peer.
+  `viewTableRow` takes `cursors` (drawn `(column, row)` to colour, the later peer winning a shared cell); `cellClasses`
+  adds `peer-cell` and `viewCell` sets the outline colour. A cell no row draws is outlined nowhere. The cell is in the
+  peer's display coordinates, so a peer with another search, filter or sort sees it offset. Two tabs of one browser
+  count as two.
+- Promote: `forkDoc` writes `forked_code` (the source's `data[0].code`, when it is text) and `forked_heads`
+  (`decodeHeads(handle.heads())`, hex; none for a bundled source) on a fork of a query. The `promote` chip follows
+  `fork` when `isPromotable` and the doc is a `Query`, and sends `DocPromote`. With `sheet.lineage` set, `DocPromote`
+  first holds the promote in `model.pending` as `Promote` at stage `Describing` and sends `columnsFor` on the source (a
+  fresh read, never `queryColumns`' cache). `ColumnsLoad` then calls `promoteColumns`: the source's columns the fork's
+  `sheet.table` lacks are `pending.columns`. None lost confirms at once. Some lost sends `lineageFor` on the source
+  (`Pending.about`) and goes through `LineageLoad` as a rename does. An empty source answer or a fork with no answer yet
+  is the unknown state, `Warning (Err reason)`. `PendingConfirm` replays through `update DocPromote` under `Confirmed`,
+  which sends `promoteDoc`. The glue refuses: a fork with no `forked_code`; a bundled or unloaded source; a source whose
+  code equals neither `forked_code` nor the fork's code; and, when the fork has `forked_heads`, a source whose `data[0]`
+  has any key but `code` that differs (by `JSON.stringify`) from `view(source, forked_heads).data[0]`, naming the keys.
+  A fork with no `forked_heads` keeps the code-only rule. A refusal writes nothing. Else it writes the source's code,
+  then the fork's `forked_code` and `forked_heads` (the source's heads after the write), each side skipped when equal,
+  so a rerun after a crash between them writes only the second. Then it opens the source.
+- Glue harness: `fakeHandle` keeps listeners per event, records `broadcasts`, and `hear(senderId, message)` plays a
+  peer's frame. `glue().link()` joins a second real repo over `Pipe`.
+
+**Charts**
+
+- `chartSql` builds the statement from `x`, `y`, `series`, `y2`, and `kind` (one of `CHART_KINDS`). `Chart` in `main.ts`
+  and `Chart_` in `Main.elm` carry the settings.
+- A chart's source must answer one row per (series, x); `examples_test.ts` checks the bundled ones.
+- `chartPoints key tbl` groups by `series` in first-seen order. Labels and series cells read through the lenient
+  `string`, never `D.string`.
+- `y2` has its own scale and is always a dashed line; refused on `kpi`. `legendName` names columns when there are two
+  scales.
+- Box: `chartSql` aggregates `min`, `BOX_QUANTILES`, `max` per x and filters null y; `chartBoxes` reads it. `series` or
+  `y2` on a box is refused.
+- Day axis: `chartRuns` places by day when every x `parseDay`s, sorts each series, and breaks a run at twice the median
+  step. Bars stay ordinal. `chartFold` folds a series past `chartPointsMax` into bucket means; the settings count what
+  folded. `chartSpan` over `y` and `y2` together / `chartAt` place both scales and the annotations alike. The x labels
+  are both scales' too, in row order.
+- Annotations: `{ at, label }` in `data[0]`, edited through `parseAnnotation`, written by `InputChange ChartAnnotations`
+  through `changeDoc`. A mark with no span or no parseable day is not drawn.
+- Legend: `legendLayout` wraps by estimated width, bounded by `legendMax` ("+N more"). `plotTop` grows 14 per extra row
+  and is clamped. `chartColours` cycles; its first is `#468`. An unsplit chart draws no legend.
+
+**Shell**
+
+- Installable: `src/manifest.webmanifest` names `src/icon.svg`; both are in `src/_redirects`.
+- Offline: `src/sw.js`, registered by `navigator.serviceWorker?.register("/sw.js")`; a refusal logs. Same-origin GETs go
+  network first, cache second. `SHELL` is every `_redirects` path plus `/`, keyed by pathname. Nothing cross-origin is
+  answered. Only the shell works offline.
+- Accessibility: `viewModal` takes a label and sets `role="dialog"`, `aria-modal`, `aria-label`. One is up at a time:
+  `closeModals` clears the palette, the shortcut sheet, the history and a held rename or delete, and closes settings
+  through `SettingsClose`, so `#settings` leaves the URL; `UrlChange` onto `#settings` clears the other four, and one
+  onto another sheet clears the history and a held edit; the toggles and `HistoryOpen` open nothing over the import
+  preview, the delete confirm or a held edit. Focus stays in the modal, in the glue: `MODAL` and `FOCUSABLE` in
+  `index.html` are the two selectors, and `topModal()` is the last `MODAL` in document order. A capture-phase `keydown`
+  on `document` takes every Tab while a modal is up, so Elm never hears it, and focuses the next or previous `FOCUSABLE`
+  through `trapStep(count, index, back)` in `src/page.mjs`, wrapping; `-1` lands on the dialog. The `MutationObserver`
+  records `document.activeElement` as `opener` when a modal mounts over none, moves focus into a new modal when it is
+  outside, and gives it back to `opener` when the last modal goes, if it `isConnected`. The palette input is a
+  `combobox` over `#palette-list` (`listbox`) of `palette-<i>` options, and `aria-activedescendant` names a row only
+  while it is drawn. Icon-only buttons, placeholder-only inputs and every `.grip` carry `aria-label`. The table is
+  `role="grid"` and `aria-multiselectable`; `inSelection` decides both the `selected` class and `aria-selected`; a
+  header cell is a `columnheader`.
+
+**Known gaps**
+
+- `ColumnCheck` builds the whole check from `col.check`, so a second rule sent before the first one's patch lands
+  overwrites it. The glue answers in the same turn, so only a harness interleaves them.
+- Snippets expand `{{x}}` inside a comment, so a commented-out reference to a deleted snippet is refused.
+- IQD draws 3 places (ISO 4217); browsers draw 0 (CLDR).
+- `convert` is typed only when `to` is a literal; a column passed as `to` leaves the sum unchecked.
+- `editAdvice` reads row indexes off each patch against the final document, so a batch that moves rows before a later
+  set can blame a shifted row. Elm sends no such batch today.
+- Two tabs naming versions of one sheet overwrite each other's names: `nameVersion` writes the sheet's whole map.
+- Subtotals hide their labels when the grouping column is hidden, and a numeric group label draws raw.
+- The page checks no role before promote or restore. A viewer sees both chips, and the sync server refuses the write
+  after.
+- A fork made before promote shipped has no `forked_code` and shows no chip; a fork made before `forked_heads` keeps the
+  code-only rule. Fork the source again.
+- Promote reads the source's columns by running `describe` on its code and the fork's from its last answer. A promote
+  clicked before the fork's first answer is the unknown state.
+- A promote of a bundled query that drops a column shows the unknown-state warning, and the glue refuses after Confirm.
+- The dependents check compares column names only: a changed type or order of a kept column warns nobody. Promote
+  compares `data[0]` keys only, so the source's document name is never compared.
+- More than `peersMax` peers draws `peersMax here`.
+- `@library:freshness` and `@library:lineage` resolve on the server, not in the page.
+- `describe` results carry no type in the page, and `WINDOW_TYPES` is server-only.
+- A back or forward onto `#settings` while the import preview is up mounts both, and the Tab trap holds only the later
+  one in document order.
+- The rename and delete warning names only a column `library:lineage` claims: a name two joined refs both hold is
+  claimed by neither, and a row with a null `depends_on` names no sheet, so neither warns.
+- A refused `historyView` shows its refusal in the modal, and the modal also keeps saying it is reading that version.
+- Each `Dom` call waits a frame, so a keyboard follow lands several frames after its key. Two follows that start one
+  frame apart can read one cell against the other's scroll; the next key corrects it.
+- `follow` plans `focus-pin`'s stuck left from the model at the key. A column nudge's document can land before the
+  frame, and then a mark the plan did not expect counts where it sits.
+- A codex table whose name holds a dash or space has no ref form.
+- A codex ref in a page query refuses at `CODEX_PREVIEW_MAX` rows, the server at more than that.
+- `scanRefs` reads a ref inside a `--` SQL comment, so a commented-out codex ref still opens a far connection and can
+  refuse 413.
+- The history compare reads columns by name and position: a renamed column reads as one added and one removed, and two
+  blank-named columns compare in position.
+- Search reads a `json` cell's text, so a number list that draws a sparkline matches "1, 2", and a null nested in a
+  `json` cell matches "null". `drawsText` is per type, not per cell.
+
+### Schema (`schema/db.sql`)
+
+- **usr** — identity, name, email (citext), password, `stripe_customer_id`.
+- **sheet** — the polymorphic row. `sheet_id` is generated `type || ':' || doc_id`. Marketplace fields (`sell_id` from
+  `md5(doc_id||created_by)`, `sell_type`, `sell_price`, `license`, `buy_id`, `buy_price`), `row_0`, `name`, `tags`,
+  `public`.
+- **sheet_usr** — membership; `role` is owner, editor or viewer.
+- **db** — codex DSNs, encrypted under `DSN_ENCRYPTION_KEY`. `db_id` PK, index on `(sheet_id, created_at desc)`. No
+  unique key on `sheet_id`: the newest row is current, the one before still opens.
+- **secret** — a sheet's secrets, encrypted. No unique key on `(sheet_id, name)`, for the same rollover.
+- **net** — rows for `net-*` sheets and the run log for `alert` and `codex-*`. `meta` is what the run cost. `net_id` PK,
+  index on `(sheet_id, created_at desc)`, unique `net_hook_signature_idx`. `trimNet()` keeps the newest `NET_KEEP` per
+  sheet; a sheet that keeps everything writes to a table.
+- **webhook** — `url` per sheet and the last delivery's `delivered_at`, `status`, `failures`.
+- **audit** — `sheet_id` (no foreign key), nullable `usr_id`, `action`, `via`, `detail`. Never trimmed.
+- **payment** — marketplace transactions.
+
 ## TODO
 
 A queue, not a history. An item with one code site is a `TODO:` comment at that site.
