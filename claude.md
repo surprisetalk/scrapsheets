@@ -670,10 +670,10 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   palette (Ctrl/⌘+K), shortcuts (Ctrl/⌘+/). `shortcutGroups` carries each key's `Msg`, and `paletteCommands` reads it.
 - The palette opens with nothing selected (`selected = -1`). `paletteRows` adds "subscribe to this sheet" (logged in,
   over a table, query, net-http or net-hook), "build a cohort table" (a date and a key column known), "score this
-  sheet's customers (RFM)" (a date, a key and a usd column known) and "segment this sheet (k-means)" (a key and at least
-  two other `numericColumn`s known, `k` 3) ahead of `paletteCommands`. The last three read the same guesses and go
-  through one `draft`. `newDoc` turns `data[0].cohort`, `.rfm` or `.kmeans` into `code`, and a `kmeans` draft keeps the
-  first `KMEANS_DIMS` columns.
+  sheet's customers (RFM)" (a date, a key and a money column known, `usd` or `money:XXX`) and "segment this sheet
+  (k-means)" (a key and at least two other `numericColumn`s known, `k` 3) ahead of `paletteCommands`. The last three
+  read the same guesses and go through one `draft`. `newDoc` turns `data[0].cohort`, `.rfm` or `.kmeans` into `code`,
+  and a `kmeans` draft keeps the first `KMEANS_DIMS` columns.
 - Export chips link to `/export/<id>.<format>` for csv and xlsx.
 - `arrangeControls` decides where the arrangement is offered: table, query, library, shop.
 - The arrangement (sort/`rank`, `filter`, `hidden`, `pinned`, `width`, `decimals`, `format`, `shade`) lives on the
@@ -750,7 +750,7 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   at the last drawn row. A selection can still rest on an undrawn row after the rows change under it; there a keystroke
   and Enter refuse, `updateDocMsg` collects `undrawn` (no wildcard: a new `DocMsg` names its display rows there), and
   `replaceMatches` checks its matches. Any undrawn row refuses the whole edit through `undrawnRows`, with nothing
-  written. `rowSplices` takes `(Int -> Maybe Int)`. Paste appends past the drawn rows.
+  written. `rowSplices` takes `(Int -> Maybe Int)`. Paste appends past the drawn rows, and one undo takes it all back.
 - Rename and delete warning: in `updateDocMsg`'s Tab tail, after every refusal, `atRisk` names the columns a header
   rename (`SheetWrite` at y = 0, name changed) or `SheetColumnDelete` takes away, and a promote (see Presence and
   promote) names the source's columns the fork's answer lacks. A non-empty list holds the change in `model.pending`
@@ -803,14 +803,16 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   `historyView { id, hash }` → `view(doc, [hash]).data` → `historyShown { hash, columns, rows }`. Both answers are
   matched by id, and a view also by hash. The past lives in `model.history`, never `sheet`. `updateHistory` is the one
   `HistoryMsg` case. `viewHistory` draws a plain `table#past` of text cells through `viewModal`; a `time` of 0 draws
-  `change <seq>`. While it is up, `updateKeyDown` answers Escape alone and `ClipboardPaste` does nothing. The glue's
-  refusals ride `catchy` to `model.error`, and `viewHistory` draws `viewError` too, because the scrim covers the banner.
-  Under the restore button, `markRows` compares the picked past rows with the open `Tab`'s live rows (`sheet.doc`) by
-  document row position and column position, and `viewHistory` draws `table#past` from it. A cell that differs gets
-  `td.changed`. A live row the version lacks is drawn from today's cells as `tr.added`. A version row the sheet lacks is
-  `tr.removed`. `p#past-summary` reads `N cells changed, A rows added, R rows removed`. The compare is by column name,
-  since `historyShown` carries names and no keys. When the names differ from the live ones, the table is unmarked, there
-  are no counts, and the line is `rollbackPatches`' wording (`Expected the version's columns to match today's. ...`, or
+  `change <seq>`. While it is up, `updateKeyDown` answers Escape alone and `ClipboardPaste` does nothing. Under any
+  other panel, `covered` refuses paste and every key but Escape, the arrows (they move the selection, never a row or
+  column) and the keys that open or close a panel. The glue's refusals ride `catchy` to `model.error`, and `viewHistory`
+  draws `viewError` too, because the scrim covers the banner. Under the restore button, `markRows` compares the picked
+  past rows with the open `Tab`'s live rows (`sheet.doc`) by document row position and column position, and
+  `viewHistory` draws `table#past` from it. A cell that differs gets `td.changed`. A live row the version lacks is drawn
+  from today's cells as `tr.added`. A version row the sheet lacks is `tr.removed`. `p#past-summary` reads
+  `N cells changed, A rows added, R rows removed`. The compare is by column name, since `historyShown` carries names and
+  no keys. When the names differ from the live ones, the table is unmarked, there are no counts, and the line is
+  `rollbackPatches`' wording (`Expected the version's columns to match today's. ...`, or
   `the same columns in another order`). A sheet that is not a `Tab` gets the unmarked table and no line. A cell compares
   as `cellText` reads it, so a null and a blank are equal. `style.css` draws the three classes under `#past`.
 - Version names: `name` comes from `Stored` key `versions`, `{ sheet id: { hash: name } }`, this browser only, like
@@ -839,10 +841,9 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 **Codex**
 
 - A codex id is no automerge document: `changeId` skips `repo.find` for a `codex-` id, and `selectDoc` hands Elm a doc
-  of `{ type }`, so the page selects a codex again on every url change. `DocSelect` sets `model.codex` (`id`, `tables`,
-  `picked`) and sends `codexLoad`; a `DocSelect` of the codex already open keeps its tables, pick and rows and sends
-  nothing. `CodexRefresh` (the "refresh" chip) asks again. Nothing polls: each list read opens a far connection and
-  writes a `codexRun` row.
+  of `{ type }`, so a boot selects a codex twice. `DocSelect` sets `model.codex` (`id`, `tables`, `picked`) and sends
+  `codexLoad`; a `DocSelect` of the codex already open keeps its tables, pick and rows and sends nothing. `CodexRefresh`
+  (the "refresh" chip) asks again. Nothing polls: each list read opens a far connection and writes a `codexRun` row.
 - `loadCodex` answers `codexLoaded` with `{ id, tables }` or `{ id, error }` on every path, logged out included, matched
   by id. `codexTablesDecoder` reads both server shapes through `tableDecoder` by column name.
 - `viewCodex` lists `button.chip.codex-table` ("name · N columns", a `title` of each column and type, `aria-pressed` on
@@ -906,7 +907,8 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   `y2` on a box is refused.
 - Day axis: `chartRuns` places by day when every x `parseDay`s, sorts each series, and breaks a run at twice the median
   step. Bars stay ordinal. `chartFold` folds a series past `chartPointsMax` into bucket means; the settings count what
-  folded. `chartSpan` / `chartAt` place points and annotations alike.
+  folded. `chartSpan` over `y` and `y2` together / `chartAt` place both scales and the annotations alike. The x labels
+  are both scales' too, in row order.
 - Annotations: `{ at, label }` in `data[0]`, edited through `parseAnnotation`, written by `InputChange ChartAnnotations`
   through `changeDoc`. A mark with no span or no parseable day is not drawn.
 - Legend: `legendLayout` wraps by estimated width, bounded by `legendMax` ("+N more"). `plotTop` grows 14 per extra row

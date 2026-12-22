@@ -321,6 +321,31 @@ Deno.test({
     await page.go("/");
     const row = page.all("tbody tr").find((tr) => tr.textContent?.includes("shared"));
     assert(row?.textContent?.includes(seen), "the library row shows when the sheet was opened");
+
+    // Elm asks for the shop itself, over XMLHttpRequest, which the harness does not record. The search box writes `?q=`,
+    // and a url change that stays on the shop must not select it again.
+    const shop: string[] = [];
+    Object.defineProperty(globalThis, "XMLHttpRequest", {
+      configurable: true,
+      writable: true,
+      value: class {
+        addEventListener() {}
+        open(_method: string, url: string) {
+          shop.push(url);
+        }
+        setRequestHeader() {}
+        send() {}
+      },
+    });
+    await page.go("/shop");
+    await until(page.settle, "the shop's listings to be asked for", () => shop.length > 0);
+    assertEquals(shop.length, 1, "opening the shop asks once");
+    for (const typed of ["b", "bu"]) await page.type_(page.all("input[placeholder=search]")[0], typed);
+    assertEquals(page.search(), "?q=bu", "the search reached the url");
+    assertEquals(shop.length, 1, `a search in the shop asks for nothing, received ${shop.join(", ")}`);
+    await page.go("/");
+    await page.go("/shop");
+    await until(page.settle, "the shop to be asked for again", () => shop.length > 1);
     page.close();
   },
 });

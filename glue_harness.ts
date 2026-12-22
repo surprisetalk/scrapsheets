@@ -316,6 +316,7 @@ export const glue = async (
     /** The document the repo holds, read back the way the page would. */
     document: async (id: string) => (await repo.find(id.split(":")[1]))?.doc(),
     path: () => dom.window.location.pathname.slice(1),
+    search: () => dom.window.location.search,
     handles,
     /** A second real repo on the page's repo, over an in-memory wire. */
     link: () => {

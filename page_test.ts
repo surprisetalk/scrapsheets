@@ -1176,6 +1176,19 @@ Deno.test("a query sheet opens arranged the way it was left", async () => {
   assert(styles.some((style) => style.includes("display: none")), "the stored hidden column should not render");
   assert(styles.some((style) => style.includes("220px")), "the stored width should be on the column");
   assert(text().includes("1 columns hidden"), `the filter bar should say so, got: ${text().slice(0, 300)}`);
+
+  // The editor names five sheets a query can read, and says there are more only when there are.
+  const listed = async (ids: string[]) => {
+    app.ports.librarySynced.send(Object.fromEntries(ids.map((id) => [id, { name: id }])));
+    await settle();
+    return all("div").map((d) => d.textContent ?? "").find((t) => t.startsWith("Sheet refs: "));
+  };
+  const others = ["chart:a", "chart:b", "chart:c", "alert:a", "alert:b"];
+  assertEquals(await listed([...others, "table:a", "query:a"]), "Sheet refs: @query:a, @table:a");
+  assertEquals(
+    await listed(["a", "b", "c", "d", "e", "f"].map((n) => `table:${n}`)),
+    "Sheet refs: @table:a, @table:b, @table:c, @table:d, @table:e ...",
+  );
 });
 
 // A pinned column stays put while the table scrolls sideways. Its left edge is

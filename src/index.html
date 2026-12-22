@@ -1166,7 +1166,7 @@
             debug.log('selectDoc:', id);
             lastRun = { id: null, key: null, data: null };
             // A filtered refusal carries no sheet id, so one for another sheet must not land on this banner.
-            // Opening settings selects the same sheet again, and its answer still lands.
+            // A boot selects the same sheet twice, and an answer to the first still lands.
             if (previewing?.id !== id) previewing = null;
             // Before either early return, so the library and the shop listen
             // to nothing.

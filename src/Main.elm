@@ -2248,16 +2248,14 @@ arrange model next =
 
 type Stat
     = Numeric
-        { histogram : Dict String Int
-        , count : Int
+        { count : Int
         , sum : Float
         , min : Maybe Float
         , max : Maybe Float
         }
     | Enumerative
     | Descriptive
-        { lengths : Dict Int Int
-        , keywords : Dict String Int
+        { keywords : Dict String Int
         , count : Int
         , sum : Int
         , min : Maybe Int
@@ -3895,6 +3893,26 @@ tableBounds model =
             { maxX = 0, maxY = 0 }
 
 
+{-| Whether a panel is drawn over the table, so that an edit would change a table
+nobody can see. A held rename or delete draws its panel only once it has a
+warning to show. Until then the table is in view, and typing must not be lost.
+The history is not here: `updateKeyDown` and `ClipboardPaste` ask it first,
+because it refuses the arrows too.
+-}
+covered : Model -> Bool
+covered model =
+    let
+        warned =
+            case Maybe.map .stage model.pending of
+                Just (Warning _) ->
+                    True
+
+                _ ->
+                    False
+    in
+    List.any identity [ model.palette /= Nothing, model.showShortcuts, model.showSettings, model.importing /= Nothing, model.deleteConfirm /= Nothing, warned ]
+
+
 {-| Scroll the table so the focus cell, the moving end of the selection, sits
 below the sticky header and right of the sticky columns. The keyboard asks for
 it and the mouse does not: a click lands on a cell the pointer can see.
@@ -3918,7 +3936,7 @@ onto a scroll nobody asked for.
 -}
 follow : ( Model, Cmd Msg ) -> ( Model, Cmd Msg )
 follow ( { sheet } as model, cmd ) =
-    if List.any identity [ model.palette /= Nothing, model.showShortcuts, model.showSettings, model.importing /= Nothing, model.deleteConfirm /= Nothing, model.pending /= Nothing ] then
+    if covered model then
         ( model, cmd )
 
     else
@@ -4079,7 +4097,13 @@ update msg ({ sheet, auth } as model) =
                         next.share
               }
             , Cmd.batch
-                [ changeId next.id
+                [ -- A url change that stays on the drawn sheet -- the search box
+                  -- writing `?q=`, the settings opening -- selects nothing: a
+                  -- second select empties the sheet, runs its query again and
+                  -- asks for the shop's listings again. Both ids are asked: the
+                  -- url's sheet can still be loading, and the glue can open a
+                  -- sheet it made without this model hearing of the url.
+                  iif (next.id == model.id && next.id == sheet.id) Cmd.none (changeId next.id)
                 , -- Load the member list when the settings modal opens, and
                   -- again when it stays open onto a different sheet. Without the
                   -- second case, navigating with the panel up left the first
@@ -4134,9 +4158,9 @@ update msg ({ sheet, auth } as model) =
                     data.data.doc |> D.decodeValue docDecoder |> Result.mapError D.errorToString
 
                 -- A codex has no automerge document for index.html's `changeId`
-                -- to recognise, so the page selects it again on every url change
-                -- (twice at boot, again for settings). Each read of its tables
-                -- opens a connection to the far database.
+                -- to recognise, so a boot selects it twice: the glue once, Elm's
+                -- init once. Each read of its tables opens a connection to the
+                -- far database.
                 reopened =
                     Maybe.map .id model.codex == Just data.id
             in
@@ -5999,8 +6023,8 @@ update msg ({ sheet, auth } as model) =
                     ( model, Cmd.none )
 
         ClipboardPaste text ->
-            -- Refused under a past version, for the reason `updateKeyDown` gives.
-            if model.history == Nothing then
+            -- Refused under a panel, for the reasons `updateKeyDown` gives.
+            if model.history == Nothing && not (covered model) then
                 updatePaste text model
 
             else
@@ -7071,6 +7095,14 @@ updateKeyDown event ({ sheet } as model) =
     else if (event.ctrl || event.meta) && event.key == "h" then
         update (FindOpen True) model
 
+    else if covered model && event.key /= "Escape" && not (String.startsWith "Arrow" event.key) then
+        -- A panel does not stop this subscription: the palette's Dom.focus is a
+        -- Task that lands a frame later, and the shortcut sheet and the settings
+        -- focus a div and a button, which `keyEventDecoder` lets through. The
+        -- keys above open and close panels, and Escape closes one below. An
+        -- arrow only moves the selection: see `nudge` for the ones that edit.
+        ( model, Cmd.none )
+
     else if (event.ctrl || event.meta) && String.toLower event.key == "d" && event.shift then
         -- The whole sheet, not the selection, which is why it is here and in the
         -- palette rather than in a column's panel. Lowercased because a browser
@@ -7113,10 +7145,10 @@ updateKeyDown event ({ sheet } as model) =
     else if event.key == "Enter" && sheet.findReplace /= Nothing then
         update FindNext model
 
-    else if (event.ctrl || event.meta) && event.key == "z" && not event.shift then
+    else if (event.ctrl || event.meta) && String.toLower event.key == "z" && not event.shift then
         update Undo model
 
-    else if (event.ctrl || event.meta) && event.key == "z" && event.shift then
+    else if (event.ctrl || event.meta) && String.toLower event.key == "z" && event.shift then
         update Redo model
 
     else if (event.ctrl || event.meta) && event.key == "y" then
@@ -7199,17 +7231,11 @@ updateKeyDown event ({ sheet } as model) =
                 -- Not Alt alone: on Windows and Linux Alt+←/→ is the browser's
                 -- back and forward, and a subscription cannot preventDefault it.
                 --
-                -- A panel over the table does not stop this subscription: the
-                -- palette's Dom.focus is a Task that lands a frame later, and
-                -- the shortcut sheet and the settings focus a div and a button,
-                -- which `keyEventDecoder` lets through. A move there would edit
-                -- a table nobody can see. The import preview, the delete
-                -- confirm and a held rename open the same kind of dialog over
-                -- the table -- model.history is the one exception, gated at
-                -- the top of this function instead, because every other key is
-                -- refused there too and not only this one.
+                -- Refused here because the gate above lets the arrows through. A
+                -- held rename or delete names its column by position, so nothing
+                -- moves while one is held, even before its panel is drawn.
                 nudge dx dy =
-                    if List.any identity [ model.palette /= Nothing, model.showShortcuts, model.showSettings, model.importing /= Nothing, model.deleteConfirm /= Nothing, model.pending /= Nothing ] then
+                    if covered model || model.pending /= Nothing then
                         ( model, Cmd.none )
 
                     else
@@ -7450,9 +7476,10 @@ updatePaste text ({ sheet } as model) =
                             |> Maybe.withDefault (String.fromInt x)
 
                     else
-                        String.fromInt x
+                        String.fromInt (freshColKey tbl.cols + x - currentColCount)
 
-                -- Generate patches for each cell value
+                -- Generate patches for each cell value, each with the patch that puts the old cell back. A row
+                -- the paste adds has none: undo takes the whole row off.
                 cellPatches =
                     data
                         |> List.indexedMap
@@ -7466,18 +7493,42 @@ updatePaste text ({ sheet } as model) =
 
                                                 y =
                                                     docRowFor (sel.y + rowOffset)
+
+                                                key =
+                                                    colKey x
+
+                                                path =
+                                                    [ E.int y, E.string key ]
                                             in
-                                            { action = "set"
-                                            , path = [ E.int y, E.string (colKey x) ]
-                                            , value = Array.get x tbl.cols |> Maybe.map (\col -> cellValue col value) |> Maybe.withDefault (E.string value)
-                                            }
+                                            ( { action = "set"
+                                              , path = path
+                                              , value = Array.get x tbl.cols |> Maybe.map (\col -> cellValue col value) |> Maybe.withDefault (E.string value)
+                                              }
+                                            , Array.get (y - 1) tbl.rows
+                                                |> Maybe.map
+                                                    (\old ->
+                                                        case Dict.get key old of
+                                                            Just was ->
+                                                                { action = "set", path = path, value = was }
+
+                                                            Nothing ->
+                                                                { action = "del", path = path, value = E.null }
+                                                    )
+                                            )
                                         )
                             )
                         |> List.concat
 
                 -- Combine all patches: columns first, then rows, then values
                 allPatches =
-                    newColPatches ++ newRowPatches ++ cellPatches
+                    newColPatches ++ newRowPatches ++ List.map Tuple.first cellPatches
+
+                backward =
+                    List.concat
+                        [ List.filterMap Tuple.second cellPatches
+                        , iif (neededRows > 0) [ { action = "splice", path = [], value = E.list E.int [ currentRowCount + 1, neededRows ] } ] []
+                        , iif (neededCols > 0) [ { action = "splice", path = [ E.int 0 ], value = E.list E.int [ currentColCount, neededCols ] } ] []
+                        ]
 
                 -- A pick the column cannot hold refuses the whole paste.
                 refusal =
@@ -7496,7 +7547,9 @@ updatePaste text ({ sheet } as model) =
                         ( model, Cmd.none )
 
                     else
-                        ( model, changeDoc { id = sheet.id, data = allPatches } )
+                        ( { model | sheet = { sheet | undoStack = { forward = allPatches, backward = backward } :: sheet.undoStack |> List.take 50, redoStack = [] } }
+                        , changeDoc { id = sheet.id, data = allPatches }
+                        )
 
         Ok _ ->
             ( { model | error = computedCell }, Cmd.none )
@@ -8224,7 +8277,18 @@ paletteRows model query =
 
         money : Maybe String
         money =
-            firstColumn (\c -> c.typ == Usd)
+            firstColumn
+                (\c ->
+                    case c.typ of
+                        Usd ->
+                            True
+
+                        Money _ ->
+                            True
+
+                        _ ->
+                            False
+                )
 
         -- `newDoc` in index.html reads `field` and writes the statement into
         -- `code`.
@@ -8647,8 +8711,7 @@ computeNumericStats rows key =
                     |> Maybe.andThen (D.decodeValue number >> Result.toMaybe)
                     |> Maybe.map
                         (\n ->
-                            { histogram = stat.histogram |> Dict.update (String.fromFloat n) (Maybe.withDefault 0 >> (+) 1 >> Just)
-                            , count = stat.count + 1
+                            { count = stat.count + 1
                             , sum = stat.sum + n
                             , min = stat.min |> Maybe.withDefault n |> min n |> Just
                             , max = stat.max |> Maybe.withDefault n |> max n |> Just
@@ -8656,7 +8719,7 @@ computeNumericStats rows key =
                         )
                     |> Maybe.withDefault stat
             )
-            { histogram = Dict.empty, count = 0, sum = 0, min = Nothing, max = Nothing }
+            { count = 0, sum = 0, min = Nothing, max = Nothing }
         |> Numeric
 
 
@@ -8670,8 +8733,7 @@ computeTextStats rows key =
                     |> Maybe.andThen (D.decodeValue string >> Result.toMaybe)
                     |> Maybe.map
                         (\s ->
-                            { lengths = stat.lengths |> Dict.update (String.length s) (Maybe.withDefault 0 >> (+) 1 >> Just)
-                            , keywords = s |> String.split " " |> List.foldl (\k -> Dict.update k (Maybe.withDefault 0 >> (+) 1 >> Just)) stat.keywords
+                            { keywords = s |> String.split " " |> List.foldl (\k -> Dict.update k (Maybe.withDefault 0 >> (+) 1 >> Just)) stat.keywords
                             , count = stat.count + 1
                             , sum = stat.sum + String.length s
                             , min = min (String.length s) (Maybe.withDefault (String.length s) stat.min) |> Just
@@ -8680,7 +8742,7 @@ computeTextStats rows key =
                         )
                     |> Maybe.withDefault stat
             )
-            { lengths = Dict.empty, keywords = Dict.empty, count = 0, sum = 0, min = Nothing, max = 0 }
+            { keywords = Dict.empty, count = 0, sum = 0, min = Nothing, max = 0 }
         |> Descriptive
 
 
@@ -9140,7 +9202,7 @@ resolveTable model =
         ( Ok (Dashboard tiles), _ ) ->
             Ok
                 { cols = Array.fromList [ madeCol "tile" "tile" SheetId ]
-                , rows = tiles |> List.map (\t -> Dict.singleton "tile" (E.string (String.dropLeft 1 t))) |> Array.fromList
+                , rows = tiles |> List.map (\t -> Dict.singleton "tile" (E.string (iif (String.startsWith "@" t) (String.dropLeft 1 t) t))) |> Array.fromList
                 }
 
         ( Err err1, Err err2 ) ->
@@ -9525,11 +9587,17 @@ must call the same two rows the same distance apart. `MainTest.elm` and
 similarity : String -> String -> Float
 similarity a b =
     let
+        left =
+            trigrams a
+
+        right =
+            trigrams b
+
         shared =
-            Set.size (Set.intersect (trigrams a) (trigrams b))
+            Set.size (Set.intersect left right)
 
         total =
-            Set.size (trigrams a) + Set.size (trigrams b) - shared
+            Set.size left + Set.size right - shared
     in
     -- Two empty strings are the same string; anything against an empty one
     -- shares nothing.
@@ -10393,9 +10461,6 @@ cellDecoder : Type -> Maybe Int -> Maybe NumberFormat -> Int -> Int -> D.Decoder
 cellDecoder typ decimals format i n =
     D.maybe
         (case typ of
-            Unknown ->
-                D.map text string
-
             SheetId ->
                 D.string |> D.map (\id -> H.a [ A.href ("/" ++ id), S.overflowVisible, S.whiteSpaceNowrap, S.paddingRightRem 0.5 ] [ text "view" ])
 
@@ -10432,9 +10497,6 @@ cellDecoder typ decimals format i n =
             Duration ->
                 D.oneOf [ D.map (text << formatNumber Duration decimals format) number, D.map text string ]
 
-            Date ->
-                D.map text string
-
             Json ->
                 -- A flat array of numbers is a series, and a series is drawn.
                 -- Everything else -- an object, a nested array, an array of one
@@ -10449,12 +10511,6 @@ cellDecoder typ decimals format i n =
                             )
                     , D.map text string
                     ]
-
-            Enum _ ->
-                D.map text string
-
-            Multi _ ->
-                D.map text string
 
             Delete ->
                 D.string |> D.map (\sheet_id -> H.button [ A.onClick (DocDelete sheet_id) ] [ text "delete" ])
@@ -10566,8 +10622,7 @@ thumbNamesDecoder =
 
 
 
--- Search reads a thumb that may be malformed as no names: the Thumb cell decoder
--- is the loud path and fails the same thumb when it is drawn.
+-- Search reads a thumb that may be malformed as no names: the Thumb cell draws the same thumb blank.
 
 
 thumbNames : D.Value -> List String
@@ -11138,16 +11193,9 @@ viewCell sheet stats pins extents grab cursors mark i n col row =
                                 |> Dict.get col.key
                                 |> Maybe.withDefault (E.string "")
                                 |> D.decodeValue (cellDecoder col.typ (Dict.get col.key sheet.decimals) (Dict.get col.key sheet.formats) i n)
-                                |> Result.map (Maybe.withDefault (text ""))
-                                |> Result.mapError (D.errorToString >> text)
-                                |> (\r ->
-                                        case r of
-                                            Ok x ->
-                                                x
-
-                                            Err x ->
-                                                x
-                                   )
+                                |> Result.toMaybe
+                                |> Maybe.andThen identity
+                                |> Maybe.withDefault (text "")
 
                         -- This arm is the data rows; the header, the stats and
                         -- the totals are other arms, and go unshaded.
@@ -12039,7 +12087,7 @@ viewDashboard tiles =
                     (\tile ->
                         let
                             id =
-                                String.dropLeft 1 tile
+                                iif (String.startsWith "@" tile) (String.dropLeft 1 tile) tile
                         in
                         H.div [ A.class "panel", S.backgroundColor "#fff", S.overflowHidden ]
                             [ H.a [ A.href ("/" ++ id), S.displayBlock, S.paddingRem 0.375, S.fontSizeRem 0.8125, S.borderBottom "1px solid #aaa" ] [ text tile ]
@@ -12530,65 +12578,68 @@ measured, so the run ends there and the next one starts after it.
 -}
 chartRuns : List ( String, List ( String, Float ) ) -> Maybe (List ( String, List (List ( Float, Float )) ))
 chartRuns series =
-    chartSpan series
-        |> Maybe.map
-            (\span ->
-                let
-                    plot =
-                        chartAt span
-                in
-                List.map
-                    (\( name, ps ) ->
-                        let
-                            -- Sorted by day and not left in arrival order: the query
-                            -- orders by x, but that is a string order, and a day
-                            -- column with inconsistent zero-padding ("2024-1-5"
-                            -- before "2024-01-10") still parses as a day while
-                            -- sorting wrong. Steps and runs mean the gaps between
-                            -- neighbouring days, and a day axis has no other
-                            -- neighbour to mean.
-                            dayed =
-                                List.filterMap (\( x, v ) -> Maybe.map (\day -> ( day, v )) (parseDay x)) ps
-                                    |> List.sortBy Tuple.first
+    Maybe.map (\span -> chartRunsIn span series) (chartSpan series)
 
-                            steps =
-                                List.map2 (\( a, _ ) ( b, _ ) -> b - a) dayed (List.drop 1 dayed)
 
-                            sorted =
-                                List.sort steps
+{-| The same over a span the caller names, so that two scales share one axis.
+-}
+chartRunsIn : ( Int, Int ) -> List ( String, List ( String, Float ) ) -> List ( String, List (List ( Float, Float )) )
+chartRunsIn span series =
+    let
+        plot =
+            chartAt span
+    in
+    List.map
+        (\( name, ps ) ->
+            let
+                -- Sorted by day and not left in arrival order: the query
+                -- orders by x, but that is a string order, and a day
+                -- column with inconsistent zero-padding ("2024-1-5"
+                -- before "2024-01-10") still parses as a day while
+                -- sorting wrong. Steps and runs mean the gaps between
+                -- neighbouring days, and a day axis has no other
+                -- neighbour to mean.
+                dayed =
+                    List.filterMap (\( x, v ) -> Maybe.map (\day -> ( day, v )) (parseDay x)) ps
+                        |> List.sortBy Tuple.first
 
-                            -- The two middle steps averaged, which is one step when
-                            -- there is an odd number of them. No steps is a series
-                            -- of one point, and nothing to break.
-                            median =
-                                case ( List.drop ((List.length sorted - 1) // 2) sorted, List.drop (List.length sorted // 2) sorted ) of
-                                    ( lo :: _, hi :: _ ) ->
-                                        toFloat (lo + hi) / 2
+                steps =
+                    List.map2 (\( a, _ ) ( b, _ ) -> b - a) dayed (List.drop 1 dayed)
 
-                                    _ ->
-                                        0
+                sorted =
+                    List.sort steps
 
-                            ( _, open, closed ) =
-                                List.foldl
-                                    (\( day, v ) ( previous, current, done ) ->
-                                        case previous of
-                                            Just was ->
-                                                if toFloat (day - was) > 2 * median then
-                                                    ( Just day, [ ( plot day, v ) ], List.reverse current :: done )
+                -- The two middle steps averaged, which is one step when
+                -- there is an odd number of them. No steps is a series
+                -- of one point, and nothing to break.
+                median =
+                    case ( List.drop ((List.length sorted - 1) // 2) sorted, List.drop (List.length sorted // 2) sorted ) of
+                        ( lo :: _, hi :: _ ) ->
+                            toFloat (lo + hi) / 2
 
-                                                else
-                                                    ( Just day, ( plot day, v ) :: current, done )
+                        _ ->
+                            0
 
-                                            Nothing ->
-                                                ( Just day, [ ( plot day, v ) ], done )
-                                    )
-                                    ( Nothing, [], [] )
-                                    dayed
-                        in
-                        ( name, (List.reverse open :: closed) |> List.filter (not << List.isEmpty) |> List.reverse )
-                    )
-                    series
-            )
+                ( _, open, closed ) =
+                    List.foldl
+                        (\( day, v ) ( previous, current, done ) ->
+                            case previous of
+                                Just was ->
+                                    if toFloat (day - was) > 2 * median then
+                                        ( Just day, [ ( plot day, v ) ], List.reverse current :: done )
+
+                                    else
+                                        ( Just day, ( plot day, v ) :: current, done )
+
+                                Nothing ->
+                                    ( Just day, [ ( plot day, v ) ], done )
+                        )
+                        ( Nothing, [], [] )
+                        dayed
+            in
+            ( name, (List.reverse open :: closed) |> List.filter (not << List.isEmpty) |> List.reverse )
+        )
+        series
 
 
 {-| The most series a legend names before it says how many more there are.
@@ -12683,16 +12734,33 @@ viewChart cfg tbl =
         boxes =
             iif (cfg.kind == Box) (chartBoxes tbl) []
 
+        -- One span for both scales and the marks: a day only one scale holds is
+        -- still a day of the one axis they share.
+        days =
+            chartSpan (series ++ second)
+
         timed =
-            chartRuns series
+            Maybe.map (\span_ -> chartRunsIn span_ series) days
 
         -- The axis is the x labels and not the rows: two series are drawn
         -- against the same one, and a bar stacks what shares a label. A box
-        -- names its own labels, one per group its query already made.
+        -- names its own labels, one per group its query already made. The labels
+        -- come in row order, so one that only the second scale holds stands
+        -- where its row does. `held` leaves out a row with no number on either
+        -- scale, and a day that a fold took into its bucket.
         xs =
             let
+                held =
+                    Set.fromList (List.map Tuple.first (points ++ List.concatMap Tuple.second second))
+
+                labels =
+                    tbl.rows
+                        |> Array.toList
+                        |> List.filterMap (Dict.get "x" >> Maybe.map (D.decodeValue string >> Result.withDefault ""))
+                        |> List.filter (\x -> Set.member x held)
+
                 arrived =
-                    iif (cfg.kind == Box) (List.map Tuple.first boxes) (List.map Tuple.first points)
+                    iif (cfg.kind == Box) (List.map Tuple.first boxes) labels
                         |> List.foldl
                             (\x ( seen, out ) ->
                                 iif (Set.member x seen) ( seen, out ) ( Set.insert x seen, x :: out )
@@ -12706,7 +12774,7 @@ viewChart cfg tbl =
                 -- bars included: the query orders by the series first, so every
                 -- day of a second series arrives after every day of the first,
                 -- and the label that arrived last is not the one at the
-                -- right-hand end. `Just` is chartRuns saying it read every x as
+                -- right-hand end. `Just` is chartSpan saying it read every x as
                 -- a day, so nothing falls back to day 0.
                 Just _ ->
                     List.sortBy (\x -> Maybe.withDefault 0 (parseDay x)) arrived
@@ -12718,7 +12786,7 @@ viewChart cfg tbl =
             xs |> List.indexedMap (\i x -> ( x, i )) |> Dict.fromList
 
         -- Every point at its place on that axis. The lookup cannot miss: xAt is
-        -- built out of these same points.
+        -- built out of the labels of both scales' points.
         place ss =
             ss
                 |> List.map
@@ -12846,7 +12914,7 @@ viewChart cfg tbl =
         -- The second scale's runs, placed the same way but never folded into the
         -- first: they are drawn through plotY2.
         runs2 =
-            case chartRuns second of
+            case Maybe.map (\span_ -> chartRunsIn span_ second) days of
                 Just byDay ->
                     byDay
 
@@ -13039,7 +13107,7 @@ viewChart cfg tbl =
         -- span's and not a lookup, so a day the data itself does not hold still
         -- lands between the days that surround it.
         marks =
-            case chartSpan series of
+            case days of
                 Nothing ->
                     []
 
@@ -13327,7 +13395,7 @@ viewQueryEditor model query =
             max 1 (List.length (String.lines (String.trim query.code)))
 
         sheetRefs =
-            model.library |> Dict.keys |> List.filter (\k -> String.startsWith "table:" k || String.startsWith "query:" k) |> List.take 5
+            model.library |> Dict.keys |> List.filter (\k -> String.startsWith "table:" k || String.startsWith "query:" k)
     in
     H.div [ S.displayFlex, S.flexDirectionColumn, S.height "100%", S.width "100%", S.minWidth "25vw" ]
         [ H.div [ S.displayFlex, S.flexGrow "1", S.minHeightRem 8, S.overflowAuto, S.backgroundColor "#f8f8f8" ]
@@ -13392,8 +13460,8 @@ viewQueryEditor model query =
           else
             H.div [ S.padding "0.5rem 0.75rem", S.backgroundColor "#f0f0f0", S.borderTop "1px solid #ddd", S.fontSizeRem 0.75, S.color "#666" ]
                 [ H.span [ S.fontWeight "600" ] [ text "Sheet refs: " ]
-                , text (String.join ", " (List.map (\s -> "@" ++ s) sheetRefs))
-                , iif (Dict.size model.library > 5) (H.span [] [ text " ..." ]) (text "")
+                , text (String.join ", " (List.map (\s -> "@" ++ s) (List.take 5 sheetRefs)))
+                , iif (List.length sheetRefs > 5) (H.span [] [ text " ..." ]) (text "")
                 ]
         ]
 
@@ -13428,7 +13496,11 @@ view ({ sheet } as model) =
                             -- What the filter keeps, a collapsed group still counted: the filter bar and the footers
                             -- speak of the filter, not of the folds.
                             unfolded =
-                                filterAndSort model.search { sheet | collapsed = Set.empty } cols rows
+                                if Set.isEmpty sheet.collapsed then
+                                    sortedRows
+
+                                else
+                                    filterAndSort model.search { sheet | collapsed = Set.empty } cols rows
 
                             doc =
                                 sheet.doc |> Result.withDefault Library

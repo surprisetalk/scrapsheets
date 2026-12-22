@@ -324,8 +324,8 @@ Deno.test({
     await page.click(page.all("button.codex-table")[0]);
     assertEquals(codex().at(-1), `${API_BASE}/codex/codex-db:abc/preview?table=order%20items`, "the server's own cap");
 
-    // Elm sends `changeId` on every url change, and a codex has no document for
-    // `changeId` to recognise, so opening settings selects the open sheet again.
+    // A url change that stays on the open sheet selects nothing, so opening
+    // settings neither drops an answer in flight nor reads the database.
     const before = codex().length;
     await page.go("/codex-db:abc#settings");
     release();
@@ -981,6 +981,38 @@ Deno.test({
     await page.key({ key: "z", ctrlKey: true });
     assertEquals(JSON.stringify(doc.data), was, "undo puts the row back where it left");
     assertEquals(rows(), drawn, "and draws it again");
+
+    // A paste past the last column and the last row, into a sheet that lost a column: the one left is keyed "1", at
+    // position 0, so a new column's key is not its position.
+    const select = async (value: string) => {
+      const cell = page.all("td").find((td) => td.textContent?.trim() === value);
+      assert(cell, `expected a cell reading ${value}`);
+      for (const type of ["mouseenter", "mousedown", "mouseup"]) await page.fire(cell, type);
+    };
+    await select("Bergen");
+    await page.key({ key: "Backspace", ctrlKey: true });
+    const left = [[{ name: "note", type: "text", key: "1" }], { "1": "a" }, { "1": "b" }, { "1": "a" }];
+    // Nobody is logged in to say which sheets read the column, so the page asks first.
+    const confirm = () => page.all(".scrim button").find((b) => b.textContent === "Delete");
+    await until(page.settle, "the question before a column goes", () => !!confirm());
+    await page.click(confirm());
+    assertEquals(doc.data, left, "the first column is gone and the second keeps its key");
+    await select("b");
+    page.app.ports.pasteFromClipboard.send("p\tq\nr\ts\nt\tu");
+    await page.settle();
+    const pasted = [
+      [{ name: "note", type: "text", key: "1" }, { name: "", type: "text", key: "2" }],
+      { "1": "a" },
+      { "1": "p", "2": "q" },
+      { "1": "r", "2": "s" },
+      { "1": "t", "2": "u" },
+    ];
+    assertEquals(doc.data, pasted, "the new column's cells are written under the new column's key");
+    await page.key({ key: "z", ctrlKey: true });
+    assertEquals(doc.data, left, "one undo restores the cells and takes off the row and the column the paste added");
+    // A browser reports a shifted letter in uppercase.
+    await page.key({ key: "Z", ctrlKey: true, shiftKey: true });
+    assertEquals(doc.data, pasted, "and Ctrl+Shift+Z pastes again");
     page.close();
   },
 });

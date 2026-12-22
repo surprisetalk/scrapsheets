@@ -547,6 +547,26 @@ Deno.test("the palette subscribes to the sheet that is open, and builds a cohort
   );
   await key(doc.getElementById("palette"), { key: "Escape" });
 
+  // Money in another currency is money.
+  app.ports.docSelected.send({
+    id: "table:euros",
+    data: {
+      doc: {
+        type: "table",
+        data: [[{ name: "plan", type: "text", key: "0" }, { name: "joined_on", type: "date", key: "1" }, {
+          name: "fee",
+          type: "money:EUR",
+          key: "2",
+        }], { "0": "pro", "1": "2024-01-03", "2": 2 }],
+      },
+    },
+  });
+  await settle();
+  await key(doc.body, { key: "k", ctrlKey: true });
+  await type("this sheet");
+  assert(rows().some((row) => row.includes("(RFM)")), `a money:EUR column is scored, got: ${rows().join("|")}`);
+  await key(doc.getElementById("palette"), { key: "Escape" });
+
   // A date column with no id-shaped or text column beside it has no key to
   // group by, and a command that can only fail is not a command.
   app.ports.docSelected.send({
@@ -736,28 +756,107 @@ Deno.test("a chart with a second column draws a second scale on the right", asyn
   // A mark the chart's own document carries, placed on the day axis.
   assertEquals(all("svg line[stroke-dasharray]").length, 1, "the bundled chart's annotation is drawn as one rule");
   assert(labels.includes("earnings"), `expected the mark's label, received ${labels.join(",")}`);
+
+  // A row with only one of the two numbers still has a place on the one axis both scales share.
+  const dashed = async (rows: [string, number | null, number | null][]) => {
+    app.ports.docQueried.send({
+      id: "chart:pair-ratio-z",
+      data: [
+        [
+          { key: "x", name: "x", type: "text" },
+          { key: "y", name: "y", type: "num" },
+          { key: "y2", name: "y2", type: "num" },
+        ],
+        ...rows.map(([x, y, y2]) => ({ x, y, y2 })),
+      ],
+    });
+    await settle();
+    const [line] = all("svg polyline").filter((p) => p.getAttribute("stroke-dasharray"));
+    return {
+      at: line.getAttribute("points")?.split(" ").map((p) => Math.round(Number(p.split(",")[0]))),
+      ends: all("svg text").filter((t) => t.getAttribute("y") === "290").map((t) => t.textContent),
+    };
+  };
+  assertEquals(
+    await dashed([["2026-01-01", 1, null], ["2026-02-01", 2, 5], ["2026-03-01", 3, 6]]),
+    { at: [438, 780], ends: ["2026-01-01", "2026-03-01"] },
+    "the second line starts at its own day, 31 of the chart's 59 days in",
+  );
+  assertEquals(
+    await dashed([["2026-01-01", 1, 4], ["2026-02-01", 2, 5], ["2026-03-01", null, 6]]),
+    { at: [60, 438, 780], ends: ["2026-01-01", "2026-03-01"] },
+    "a day only the second line holds still ends the axis",
+  );
+  assertEquals(
+    await dashed([["a", 1, 2], ["b", null, 5], ["c", 3, 6]]),
+    { at: [60, 420, 780], ends: ["a", "c"] },
+    "a label only the second line holds is drawn where its row stands",
+  );
 });
 
 Deno.test("a dashboard lays its tiles out as embeds of the sheets it names", async () => {
-  const { all } = await boot("http://localhost/dashboard:budget-watch");
+  const { app, all, settle } = await boot("http://localhost/dashboard:budget-watch");
   const srcs = all("iframe").map((f) => f.getAttribute("src"));
   assertEquals(
     srcs,
     ["/chart:burn-by-department?embed=1", "/query:budget-burn?embed=1"],
     "each tile should embed the sheet it names, in order",
   );
+  app.ports.docSelected.send({
+    id: "dashboard:typed",
+    data: { doc: { type: "dashboard", data: [{ tiles: ["chart:burn-by-department", "@query:budget-burn"] }] } },
+  });
+  await settle();
+  assertEquals(
+    all("iframe").map((f) => f.getAttribute("src")),
+    srcs,
+    "a tile typed without its @ names the same sheet",
+  );
 });
 
 Deno.test("Ctrl+/ opens the shortcut sheet and Escape closes it", async () => {
-  const { dom, doc, settle, text } = await boot("http://localhost/table:countries");
+  const { app, all, dom, doc, fire, settle, text } = await boot("http://localhost/table:countries");
   const key = async (init: Record<string, unknown>) => {
     doc.body.dispatchEvent(new dom.window.KeyboardEvent("keydown", { bubbles: true, ...init }));
     await settle();
   };
+  const writes: unknown[] = [];
+  app.ports.changeDoc.subscribe((w: unknown) => writes.push(w));
+  const norway = all("td").find((td) => td.textContent?.trim() === "Norway");
+  assert(norway, "the countries sheet draws Norway");
+  for (const type of ["mouseenter", "mousedown", "mouseup"]) await fire(norway, type);
+  // Twice, then one undo: Ctrl+Z and Ctrl+Y both have something to write.
+  await key({ key: "Delete" });
+  await key({ key: "Delete" });
+  await key({ key: "z", ctrlKey: true });
+  assertEquals(writes.length, 3, "with no panel up, the keys write");
+
   await key({ key: "/", ctrlKey: true });
   assert(text().includes("Keyboard shortcuts"), "Ctrl+/ should open the shortcut sheet");
+  // The panel covers the table, so no key and no paste may edit it.
+  for (
+    const init of [
+      { key: "Delete" },
+      { key: "Backspace" },
+      { key: "Delete", ctrlKey: true },
+      { key: "Backspace", ctrlKey: true },
+      { key: "Enter", ctrlKey: true },
+      { key: "d", ctrlKey: true },
+      { key: "D", ctrlKey: true, shiftKey: true },
+      { key: "z", ctrlKey: true },
+      { key: "y", ctrlKey: true },
+      { key: "Enter" },
+      { key: "x" },
+    ]
+  ) { await key(init); }
+  app.ports.pasteFromClipboard.send("pasted");
+  await settle();
+  assertEquals(writes.slice(3), [], "no key and no paste writes under the shortcut sheet");
+  assertEquals(all("#new-cell").length, 0, "and none opens an editor");
   await key({ key: "Escape" });
   assert(!text().includes("Keyboard shortcuts"), "Escape should close it again");
+  await key({ key: "Delete" });
+  assertEquals(writes.length, 4, "and the keys write again");
 });
 
 Deno.test("the library says which feeds ran and which are failing", async () => {
