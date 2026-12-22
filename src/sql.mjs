@@ -413,6 +413,8 @@ const CODEX_ID = new RegExp(
   String.raw`^(codex-db:[A-Za-z0-9_-]+)/([A-Za-z_][A-Za-z0-9_]*)(?:\?(${FILTER}(?:&${FILTER})*))?`,
 );
 
+const REF = `@(?:${CODEX_ID.source.slice(1)}|[a-z-]+:[A-Za-z0-9_-]+)`;
+
 /** The parts of a codex table ref, or null for any other id. The filters stay
  * percent-encoded: the page sends each as a `where` value as it stands, and the
  * server decodes them. */
@@ -425,7 +427,8 @@ export const CODEX_PREVIEW_MAX = 100;
 
 // Answers what opens at `i` and where it ends, as AlaSQL's lexer reads it: a string, a comment, a quoted name, or
 // null for code. A name holds no ', which is how the lexer tells `[it]` from the array `['it']`. A string that nothing
-// else closes ends at its last escaped quote, so `'\'` is a backslash. An unterminated string runs to the end; an
+// else closes ends at its last escaped quote, so `'\'` is a backslash,
+// unless a later ' closes it, and the SHEET('...') of a later ref has one. An unterminated string runs to the end; an
 // unterminated comment or name is code, which the engine refuses. The two bounds keep a run of
 // openers that never close linear.
 const spansOf = (code) => {
@@ -460,7 +463,7 @@ const spansOf = (code) => {
 // The text with every span of the kinds in `blanks` replaced and each position kept, for a pass that reads words. A ref
 // is stepped over whole: its id may hold `--`, which starts a comment anywhere else.
 const blankSpans = (code, blanks) => {
-  const spanAt = spansOf(code), ref = /@[a-z-]+:[A-Za-z0-9_-]+/y;
+  const spanAt = spansOf(code), ref = new RegExp(REF, "y");
   let out = "";
   for (let i = 0; i < code.length;) {
     ref.lastIndex = i;
@@ -1293,7 +1296,7 @@ export const checkQueryRows = (total, id) => {
 };
 
 const CLAUSE = /\b(select|from|where|group|having|order|limit|offset|union|except|intersect|qualify|pivot|unpivot)\b/gi;
-const SET_ARM = /\b(?:union|except|intersect)\s+(?:all\s+)?select\b/gi;
+const SET_OP = /\b(?:union(\s+all\s+select\b)?|except|intersect)\b/gi;
 const clauseAt = (s, depth, level, from, to) => {
   let last = null;
   for (let m; (m = findAt(s, depth, CLAUSE, level, from, to)); from = m.index + m[0].length) last = m[1].toLowerCase();
@@ -1395,13 +1398,15 @@ const checkJoinRows = (sql, docs) => {
   // A bracket's own bracket opens before it, so one forward pass settles them all.
   const scope = new Map([[-1, -1]]);
   for (const o of new Set(held)) if (o >= 0) scope.set(o, single.has(o) ? o : scope.get(held[o]));
-  // Each arm of a union walks its own from clause, so the arms of one scope add. A quoted name is not the word.
-  const cuts = [...blankSpans(sql, { string, name: string }).matchAll(SET_ARM)].map((m) => m.index);
+  // The arms of the statement's own `union all` add: each walks its own from clause. AlaSQL compares every pair for any
+  // other set operator, so with one of those, and inside a subquery, the arms multiply. A quoted name is not the word.
+  const ops = [...blankSpans(sql, { string, name: string }).matchAll(SET_OP)].filter((m) => depth[m.index] === 0);
+  const cuts = ops.every((m) => m[1]) ? ops.map((m) => m.index) : [];
   for (const [o, walked] of Map.groupBy(refs, ({ index }) => scope.get(held[index]))) {
-    const level = o < 0 ? 0 : depth[o] + 1;
-    const own = cuts.filter((at) => depth[at] === level && (o < 0 || held[at] === o));
-    const arms = [...Map.groupBy(walked, ({ index }) => own.findLastIndex((at) => at < index)).values()];
-    const product = arms.reduce((sum, arm) => sum + arm.reduce((n, { rows }) => n * rows, 1), 0);
+    const armOf = ({ index }) => o < 0 ? cuts.findLastIndex((at) => at < index) : -1;
+    const arms = [...Map.groupBy(walked, armOf).values()];
+    // An empty source counts as one row, or an empty arm hides what the others walk.
+    const product = arms.reduce((sum, arm) => sum + arm.reduce((n, { rows }) => n * Math.max(1, rows), 1), 0);
     if (product <= MAX_JOIN_ROWS) continue;
     throw new Error(explain(`This query joins more rows than one run is allowed.`, {
       Received: `${product} pairs to walk: ${
@@ -3318,7 +3323,115 @@ export const planQuery = (sql, cells, docs, colsOf) => {
 
 // --- registration
 
+// AlaSQL compiles a statement to JavaScript text, and most names and literals go into it as they were written. A query is
+// a stranger's: on the server it would run beside every account's rows and the signing keys, on the page beside the
+// reader's session. So a parsed statement is read before it is compiled, and only what is known to be data passes.
+// NOTE: A list of the parts a query may hold. Alternative: a list of the parts it may not. Each part nobody thought of is then a way in, and AlaSQL has raw JavaScript literals, file readers, shared tables and method calls.
+const PARTS = [
+  "Select",
+  "Expression",
+  "Op",
+  "UniOp",
+  "Column",
+  "Table",
+  "Join",
+  "StringValue",
+  "NumValue",
+  "LogicValue",
+  "NullValue",
+  "ParamValue",
+  "VarValue",
+  "FuncValue",
+  "AggrValue",
+  "ArrayValue",
+  "CaseValue",
+  "ExistsValue",
+  "OrderExpression",
+  "GroupExpression",
+  "Convert",
+  "Json",
+];
+const checkParts = (ast, kinds) => {
+  const refuse = (what, fix) => {
+    throw new Error(explain(`A query cannot hold ${what}.`, {
+      Expected: "one select statement, made of names, literals, operators and functions",
+      Source: "the SQL in this query",
+      Fix: fix,
+    }));
+  };
+  const statements = ast.statements.filter(Boolean);
+  if (statements.length !== 1 || kinds.get(statements[0].constructor) !== "Select") {
+    refuse(
+      statements.length > 1 ? "more than one statement" : "a statement that is not a select",
+      "write one select; put a `with` step in a from-clause subquery or in its own query sheet",
+    );
+  }
+  // A stack and not recursion: the text decides how deep this goes.
+  for (const left = [["", statements[0]]]; left.length;) {
+    const [key, node] = left.pop();
+    if (typeof node === "string") {
+      // The engine escapes a text value and pastes a name.
+      if (/[\\'`\r\n\u2028\u2029]/.test(node) || node === "__proto__" || (node.includes('"') && !NAMES.includes(key))) {
+        refuse(
+          `the name ${JSON.stringify(node.slice(0, 80))}`,
+          "leave quotes, backslashes and line breaks out of a name",
+        );
+      }
+      continue;
+    }
+    if (typeof node === "function") refuse("a function", "call a function by its name");
+    if (node === null || typeof node !== "object") continue;
+    if (Array.isArray(node)) {
+      for (const item of node) left.push([key, item]);
+      continue;
+    }
+    const kind = kinds.get(node.constructor);
+    if (!kind && Object.getPrototypeOf(node) !== Object.prototype)
+      refuse("that kind of expression", "write it with a function or an operator from the reference");
+    if (node.into) refuse("an into", "a query answers rows; read them from another sheet with @query:id");
+    if (kind === "FuncValue" && node.newid) refuse("a new", "call the function without it");
+    if (kind === "Op" && (node.op === "!" || (node.op === "->" && kinds.get(node.right?.constructor) === "FuncValue")))
+      refuse("a method call", "read a field with ->name, and change a value with a function, e.g. upper(name)");
+    // The engine reads `order by 'x'` as the column x.
+    if (key === "order" && kinds.get(node.expression?.constructor) === "StringValue")
+      left.push(["columnid", node.expression.value]);
+    for (const [name, value] of Object.entries(node)) {
+      if (kind === "StringValue" && name === "value") continue;
+      left.push(["", name], [name, value]);
+    }
+  }
+};
+const NAMES = ["as", "columnid"];
+
+const confine = (alasql) => {
+  const { yy } = alasql.parser, { parse } = alasql, { toJS } = yy.Op.prototype;
+  const kinds = new Map(PARTS.map((name) => [yy[name], name]));
+  alasql.parse = (sql) => {
+    const ast = parse(sql);
+    checkParts(ast, kinds);
+    return ast;
+  };
+  // scanRefs blanks every comment, and AlaSQL's own pass for it reads one inside a quoted name.
+  alasql.utils.uncomment = (sql) => sql;
+  // The cache pastes the values of an `in` list unescaped, and it finds a statement by a 32-bit hash of its text.
+  alasql.options.cache = false;
+  // x->name reads what the data holds, never what JavaScript puts on every value.
+  alasql.utils.arrow = (of, key) =>
+    of !== null && of !== undefined && typeof of !== "function" && Object.hasOwn(Object(of), key) ? of[key] : undefined;
+  yy.Op.prototype.toJS = function (...at) {
+    if (this.op !== "->") return toJS.apply(this, at);
+    const js = (part) => typeof part === "object" ? part.toJS(...at) : JSON.stringify(part);
+    return `alasql.utils.arrow(${js(this.left)},${js(this.right)})`;
+  };
+  // Every source and target that is a file, a URL or a table, and the one function that writes to its argument.
+  for (const bag of [alasql.from, alasql.into]) for (const name of Object.keys(bag)) delete bag[name];
+  delete alasql.stdfn.EXTEND;
+  for (const bag of [alasql.from, alasql.fn, alasql.aggr, alasql.stdfn, alasql.stdlib, alasql.vars])
+    Object.setPrototypeOf(bag, null);
+};
+
 export const register = (alasql) => {
+  confine(alasql);
   const fn = alasql.fn, aggr = alasql.aggr;
 
   // AlaSQL ships these uppercase only, so `select var(x)` fails with

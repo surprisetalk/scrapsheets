@@ -338,6 +338,7 @@ Deno.test("a comment, a string or a quoted name never hides the refs after it, i
       [`select 'it\\'s' as a, x from @table:t`, ["table:t"], { a: "it's", x: 1 }],
       ["select 'it''s @table:u' as a, x from @table:t", ["table:t"], { a: "it's @table:u", x: 1 }],
       [`select "@table:u" as a, x from @table:t`, ["table:t"], { a: "@table:u", x: 1 }],
+      ["select x as `a--b` from @table:t", ["table:t"], { "a--b": 1 }],
       ["select '-- /* ' as a, x from @table:t", ["table:t"], { a: "-- /* ", x: 1 }],
       [`select 1 as [5"], x from @table:t`, ["table:t"], { '5"': 1, x: 1 }],
       ["select 1 as [a--b], x from @table:t", ["table:t"], { "a--b": 1, x: 1 }],
@@ -359,9 +360,71 @@ Deno.test("a comment, a string or a quoted name never hides the refs after it, i
       assertEquals(out.data, [want], `${name}: ${code}`);
     }
   }
+  // A codex filter may hold the two dashes too.
+  assertEquals(scanRefs("select x from @codex-db:k3/orders?sku.eq.A--1 where x > 0"), {
+    sql: "select x from SHEET('codex-db:k3/orders?sku.eq.A--1') where x > 0",
+    ids: ["codex-db:k3/orders?sku.eq.A--1"],
+    cells: [],
+  });
   // What the engine cannot read as a comment or a name is code, and its refs are named.
   for (const code of ["select x /* from @table:t", "select [x from @table:t", "select `x from @table:t"])
     assertEquals(scanRefs(code).ids, ["table:t"], code);
+});
+
+Deno.test("a query is one select of data, and no text in it reaches the engine as code", () => {
+  const world = globalThis as unknown as { ran?: number };
+  const run = "globalThis.ran=1";
+  for (const [name, engine] of engines) {
+    serveSheets(engine);
+    const ask = (code: string) => engine(code, [[{ x: "a", o: { b: [{ c: 7 }] } }]]) as { data: Row[] };
+    for (
+      const code of [
+        `select \`\`${run}\`\` as k`,
+        `select (1)->constructor->constructor->\`call\`(1, '${run}')->\`call\`(1) as k`,
+        "select x->toUpperCase() as k from ?",
+        `select x from ? where x in ('"]+(${run})+["')`,
+        `select x from ? where x in ('a', '"]+(${run})+["')`,
+        `select {a:'"+(${run})+"'} as k`,
+        `select x from ? order by "']+(${run})+['"`,
+        `select [\\]+(${run})//] from ?`,
+        `select x as [\\]+(${run})//] from ?`,
+        `select cast(x as ["+(${run})+"]) as k from ?`,
+        `create function f as \`\`function(){${run}}\`\``,
+        "select new Date() as k",
+        "select extend(o, o) as k from ?",
+        "select 1 as k; select 2 as k",
+        "set @a = 1",
+        "create table evil (a int)",
+        "drop database alasql",
+        "select x into evil from ?",
+        "select * into json('evil') from ?",
+        "select * from txt('deno.json')",
+        "select * from json('deno.json')",
+        "select * from 'deno.json'",
+        "show tables",
+        "source 'deno.json'",
+        "with a as (select 1 as x) select x from a",
+      ]
+    ) {
+      let said: unknown;
+      try {
+        said = ask(code)?.data;
+      } catch (err) {
+        said = (err as Error).message;
+      }
+      assertEquals(world.ran, undefined, `${name} ran the text of: ${code}`);
+      // The one spelling here that is only odd text answers no rows; every other is refused.
+      if (code.includes(" in (")) assert(said instanceof Array || typeof said === "string", code);
+      else assert(typeof said === "string", `${name} answered ${JSON.stringify(said)} to: ${code}`);
+    }
+    // An arrow reads what the data holds, and nothing the language put there.
+    assertEquals(
+      ask("select o->b->0->c as c, o->('b')->length as n, o->constructor as k, x->0 as f, o->none->way as w from ?")
+        .data,
+      [{ c: 7, n: 1, k: undefined, f: "a", w: undefined }],
+      name,
+    );
+  }
 });
 
 Deno.test("series() is charged to the join it sits in, before the engine runs", () => {
@@ -414,6 +477,19 @@ Deno.test("series() is charged to the join it sits in, before the engine runs", 
   }
   const wide = "select a.x from @table:t a, series('2000-01-01','2100-01-01') b";
   assertThrows(() => plan(`${wide} union all ${wide}`), Error, "joins more rows");
+  // Every other set operator compares each pair, and an empty arm hides none of the rest.
+  const years = "select date from series('2000-01-01','2010-01-01')", none = "series('2001-01-01','2000-01-01')";
+  for (const op of ["union", "except", "intersect"])
+    assertThrows(() => plan(`${years} ${op} ${years}`), Error, "joins more rows");
+  assertThrows(
+    () => plan(`select 1 as n from ${none} z union select 1 as n from ${long} a, ${long} b`),
+    Error,
+    "joins more",
+  );
+  assertThrows(
+    () => engines[0][1](plan(`select count(*) as n from ${long} \`a/*\` union all select \`*/c\`, ${long} b`).sql),
+    Error,
+  );
   assertThrows(() => plan(`${decades} union all select a.date from ${long} a, ${long} b`), Error, "joins more rows");
   assertThrows(
     () => plan(`select count(*) as n from ${long} \`union select\`, ${long} b`),

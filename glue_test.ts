@@ -613,10 +613,12 @@ Deno.test({
     const open = () => page.sockets.filter((s) => !s.closed).map((s) => s.url);
     const feed = "wss://feed.example/ticks";
     const polls = () => timers.count(10_000);
+    await until(page.settle, "the poll's first answer, which plans the next", () => polls() > 0);
     assertEquals([open(), polls()], [[feed], 1], "the feed opens one socket and one poll");
 
     // A fork selects its copy without going through the address bar.
     await page.click(page.all("button").find((b) => b.textContent === "fork"));
+    await until(page.settle, "the poll's first answer, which plans the next", () => polls() > 0);
     assertEquals([open(), polls()], [[feed], 1], "the fork's own socket and poll replace the source's");
 
     await page.go("/table:slow1");
@@ -631,6 +633,7 @@ Deno.test({
     await page.go("/net-socket:feed1");
     await page.go("/table:slow2");
     await page.go("/net-socket:feed1");
+    await until(page.settle, "the poll's first answer, which plans the next", () => polls() > 0);
     assertEquals([open(), polls()], [[feed], 1], "coming back to a sheet left a moment ago starts its feed again");
     slow2.resolve(table("late cell"));
     await page.settle();
@@ -669,6 +672,7 @@ Deno.test({
     // browser reports a close() of the page's own as 1005.
     const portal = `/portal:${PORTALS[0]}`;
     await page.go(portal);
+    await until(page.settle, "the portal's socket", () => page.sockets.at(-1)!.url.includes("/portal/"));
     const dropped = page.sockets.at(-1)!;
     assert(dropped.url.endsWith(`${portal.replace(":", "/")}/sync`), `the portal's socket, got ${dropped.url}`);
     dropped.onclose?.({ code: 1006 });
@@ -678,8 +682,10 @@ Deno.test({
     assertEquals(open().filter((url) => url !== dropped.url), [], "and gives up once the page has left it");
     assertEquals(page.sockets.at(-1), dropped, "so nothing connects again");
     await page.go(portal);
+    await until(page.settle, "the portal's next socket", () => page.sockets.at(-1) !== dropped);
     const left = page.sockets.at(-1)!;
     await page.go("/table:countries");
+    await until(page.settle, "the socket left behind to close", () => left.closed);
     left.onclose?.({ code: 1005 });
     assertEquals(
       [left.closed, timers.count(1000), timers.count(10_000)],

@@ -544,10 +544,10 @@ export const sheets = (alasql, shelf, find, heads, codex) => {
       () => loaded,
     );
     const result = await timed(stages, "engine", loaded, async () => {
-      const [, answered] = await alasql([[`set @params = ?`, [params]], plan.sql]);
-      // Two statements in, two results out, and the second is a recordset.
-      // Anything else is the engine's, not the author's, and used to surface
-      // as a TypeError about `.data` two lines later.
+      alasql.vars.params = params;
+      const answered = await alasql(plan.sql);
+      // Anything but a recordset is the engine's, not the author's, and used to
+      // surface as a TypeError about `.data` two lines later.
       if (!answered?.data) {
         throw new Error(explain(`The engine returned no rows for this query.`, {
           Expected: "a recordset for the select",
