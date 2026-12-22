@@ -353,9 +353,9 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 - HTML: `npm:linkedom`. `htmlDelimited()` takes the page's one `<table>` (more is refused, named by id, caption or
   text), orders rows by `SECTION_RANK`, reads cells through `markupCell()`, and writes a quoted file for
   `parseDelimited`. An empty table or row is refused.
-- Parquet: read as bytes. `parquetRows()` checks `PARQUET_MAGIC` at both ends through `parquetFramed()`. Compressed
-  codecs are not supported. An INT64 is a number inside the safe range, else decimal text. A Date is ISO text.
-  `application/octet-stream` is not parsed.
+- Parquet: read as bytes. `parquetRows()` checks `PARQUET_MAGIC` at both ends through `parquetFramed()`, and refuses a
+  footer that declares more than `BODY_CAP` rows and values. Compressed codecs are not supported. An INT64 is a number
+  inside the safe range, else decimal text. A Date is ISO text. `application/octet-stream` is not parsed.
 - Encoding: `decodeAs()` is the one decoder: fatal, keeps a second BOM. `readFeedBody` honors the answer's `charset`;
   with none it decodes UTF-8 non-fatally and sniffs nothing. `markupText()` for XML and HTML: BOM or NUL sniff, then the
   answer's `charset`, then `XML_ENCODING` / `HTML_CHARSET` in the first `MARKUP_HEAD_BYTES` (comments and scripts cut),

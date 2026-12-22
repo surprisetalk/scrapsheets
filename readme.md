@@ -20,9 +20,9 @@ in `.git/suite-cpu`. `.githooks/pre-push` runs `deno audit`, which needs the net
 than 160 CPU seconds.
 
 `deno task status` grades every likely failure mode of the deployed service and exits nonzero when one is below 1.0. 1.0
-is the minimum passing grade, and 0.0 is total failure. The usage goals count like every other condition. snitch runs it
-every hour and mails the result each morning. The command gives `GET /status` 0.8 s and adds two conditions of its own:
-the answer came in time, and it graded enough conditions.
+is the minimum passing grade, and 0.0 is total failure. snitch runs it every hour and mails the result each morning. The
+command gives `GET /status` 0.8 s and adds two conditions of its own: the answer came in time, and it graded enough
+conditions.
 
 The server refuses to start without `JWT_SECRET`, `TOKEN_SECRET` and `DSN_ENCRYPTION_KEY`. Each is a long random string
 that stays the same across restarts. A changed value drops every session, makes every stored connection string

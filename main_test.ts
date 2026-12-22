@@ -28,6 +28,7 @@ import {
   parseNetHeaders,
   pollNetOnce,
   RATE_LIMIT_KEYS_MAX,
+  rateLimitBuckets,
   requireSecret,
   seed,
   sendDigestOnce,
@@ -78,16 +79,51 @@ Deno.test(async function allTests(t) {
   await t.step("POST /signup must send the verification email through resend with the api key", async () => {
     Deno.env.set("RESEND_API_KEY", "re_test_key");
     const origFetch = globalThis.fetch;
+    const origLog = console.log;
     let req: Request | undefined;
+    let answer = () => Promise.resolve(Response.json({ id: "email_1" }));
     globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
       const r = new Request(input, init);
       if (!r.url.startsWith("https://api.resend.com/")) return origFetch(input, init);
       req = r;
-      return Promise.resolve(Response.json({ id: "email_1" }));
+      return answer();
     }) as typeof fetch;
-    await post("", `/signup?email=dave@example.com`, {});
-    globalThis.fetch = origFetch;
-    Deno.env.delete("RESEND_API_KEY");
+    const logged: string[] = [];
+    console.log = (...args: unknown[]) => logged.push(args.join(" "));
+    const refused = async (query: string, status: number, needle: string) => {
+      rateLimitBuckets.clear();
+      const res = await app.request(`/signup${query}`, { method: "POST" });
+      const text = await res.text();
+      assertEquals(res.status, status, `POST /signup${query} must answer ${status}, got ${res.status}: ${text}`);
+      assert(text.includes(needle), `it must name ${needle}, got: ${text}`);
+    };
+    try {
+      // Nothing was sent, so nothing answers 200. An address is the caller's
+      // error and stays a 4xx, or anybody could turn the 5xx condition red.
+      await refused("", 400, "takes an email");
+      await refused("?email=dave", 400, "takes an email");
+      assertEquals(req, undefined, "an address of the wrong shape never reaches resend");
+      const refusal = (status: number, message: string) => () =>
+        Promise.resolve(Response.json({ statusCode: status, name: "validation_error", message }, { status }));
+      answer = refusal(422, "Invalid `to` field.");
+      await refused("?email=dave@nowhere", 400, "will not deliver");
+      answer = refusal(400, "Invalid `to` field.");
+      await refused("?email=dave@nowhere", 400, "will not deliver");
+      answer = refusal(400, "API key is invalid");
+      await refused("?email=dave@example.com", 502, "API key is invalid");
+      answer = () => Promise.reject(new DOMException("Signal timed out.", "TimeoutError"));
+      await refused("?email=dave@example.com", 502, "Signal timed out");
+      Deno.env.delete("RESEND_API_KEY");
+      await refused("?email=dave@example.com", 503, "RESEND_API_KEY");
+      Deno.env.set("RESEND_API_KEY", "re_test_key");
+      assertEquals(logged.filter((line) => line.includes("token=")), [], "a live token never reaches the log");
+      answer = () => Promise.resolve(Response.json({ id: "email_1" }));
+      await post("", `/signup?email=dave@example.com`, {});
+    } finally {
+      globalThis.fetch = origFetch;
+      console.log = origLog;
+      Deno.env.delete("RESEND_API_KEY");
+    }
     assert(req, "signup should send a verification email");
     assertEquals(req!.headers.get("authorization"), "Bearer re_test_key");
     const body = await req!.json();

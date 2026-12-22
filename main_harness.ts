@@ -22,7 +22,7 @@ import dbSql from "./schema/db.sql" with { type: "text" };
 
 // The port comes from DATABASE_URL, which the test task sets for the second process.
 export const DB_PORT = Number(URL.parse(Deno.env.get("DATABASE_URL") ?? "")?.port || 5434);
-export const CODEX_PORT = DB_PORT + 1;
+const CODEX_PORT = DB_PORT + 1;
 export const OWN_DSN = `postgresql://postgres@127.0.0.1:${DB_PORT}/postgres`;
 export const CODEX_DSN = `postgresql://postgres@127.0.0.1:${CODEX_PORT}/postgres`;
 // Ports nobody listens on: past the other process's pair, which listens too.

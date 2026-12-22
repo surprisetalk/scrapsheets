@@ -90,7 +90,7 @@ import * as XLSX from "xlsx";
 // WASM to instantiate on a cold start -- the reason linkedom is here. Both are
 // imported by the `/src/index.js` path because that is the browser export
 // condition: the default one pulls node:fs.
-import { parquetReadObjects } from "hyparquet";
+import { parquetMetadataAsync, parquetReadObjects } from "hyparquet";
 import { parquetWriteBuffer } from "hyparquet-writer";
 // croner: MIT, no dependencies, its own types, IANA zones through Intl; cron-parser pulls in luxon.
 import { Cron } from "croner";
@@ -357,7 +357,7 @@ ala.from.SHEET = (
   return typeof cb === "function" ? cb(rows, idx, query) : rows;
 };
 
-export type Tag<T extends string, X extends Row[]> = {
+type Tag<T extends string, X extends Row[]> = {
   type: T;
   data: X;
 };
@@ -398,7 +398,7 @@ export type Type =
   | ["array", Type]
   | ["tuple", Type[]]
   | { [k: string]: Type };
-export type Row<T = unknown> = Record<string | number, T>;
+type Row<T = unknown> = Record<string | number, T>;
 export type Col = {
   name: string;
   type: Type;
@@ -406,7 +406,7 @@ export type Col = {
   check?: { required?: boolean; unique?: boolean; min?: number; max?: number };
 };
 export type Table = [Row<Col>, ...Row[]];
-export type Args = { key: string; value: unknown }[];
+type Args = { key: string; value: unknown }[];
 export type Template =
   | Tag<"template", [Template]>
   | Tag<"table", [Row<Col>]>
@@ -420,22 +420,22 @@ export type Query = { lang: "sql"; code: string; args: Args };
 // refused by name where it is read: a verb this server does not send would go
 // out as a GET, which a feed answers with the wrong thing rather than not at
 // all. `netMethods` in `src/Main.elm` is the copy the language boundary forces.
-export const NET_METHODS = ["GET", "POST", "PUT"] as const;
+const NET_METHODS = ["GET", "POST", "PUT"] as const;
 export type Method = typeof NET_METHODS[number];
 // The ways a feed hands out its pages, and the one list of them. A sheet
 // spelling anything else is refused by name where it is read, the way a method
 // outside NET_METHODS is: a scheme this server cannot follow would read page
 // one forever and call the feed complete.
-export const PAGE_BY = ["page", "offset", "cursor", "link"] as const;
-export type PageBy = typeof PAGE_BY[number];
+const PAGE_BY = ["page", "offset", "cursor", "link"] as const;
+type PageBy = typeof PAGE_BY[number];
 // What a good run does to the runs before it, and the one list of them. A sheet
 // spelling anything else is refused by name where it is read, the way a page
 // mode outside PAGE_BY is: a mode this server does not know would append under
 // a sheet that says it replaces, and the sheet would read as a log of every
 // poll instead of the answer it asked to hold. `netModes` in `src/Main.elm` is
 // the copy the language boundary forces.
-export const NET_MODES = ["append", "replace", "upsert"] as const;
-export type NetMode = typeof NET_MODES[number];
+const NET_MODES = ["append", "replace", "upsert"] as const;
+type NetMode = typeof NET_MODES[number];
 // `cursor` names the query parameter this feed takes a since-value in. The
 // watermark itself is not here: it is the poller's, not the user's. `body` is
 // templated the way a header is: `{{secret:name}}` out of the secret table, and
@@ -500,7 +500,7 @@ export type Alert = {
 // series each row belongs to. `y2` is a second column on a scale of its own, and
 // `annotations` are the moments marked on a time axis; both are the page's to
 // draw, and both are here so a document carrying them still types.
-export type Chart = {
+type Chart = {
   source: string;
   kind: string;
   x: string;
@@ -511,8 +511,8 @@ export type Chart = {
 };
 // A dashboard owns no data: it names the sheets to show, and each tile is that
 // sheet. Its own rows are therefore the list of what it names.
-export type Dashboard = { tiles: string[] };
-export type NetSocket = { url: string };
+type Dashboard = { tiles: string[] };
+type NetSocket = { url: string };
 export type Sheet =
   | Tag<"template", [Template]>
   | Tag<"table", Table>
@@ -526,7 +526,7 @@ export type Sheet =
   // that arm named a type that cannot exist while refusing the two that do.
   | Tag<`codex-${string}`, []>;
 
-export type Page = {
+type Page = {
   data: Table;
   count: number;
   offset: number;
@@ -596,7 +596,7 @@ const assertSheetOwner = async (c: Context, sheet_id: string): Promise<void> => 
 const sheet = async (
   c: Context,
   sheet_id: string,
-  { limit, offset, ...qs }: Record<string, string>,
+  { limit, offset }: Record<string, string>,
   // The @sheet refs already being resolved above this call, so a query sheet
   // that reaches itself is reported as a cycle instead of blowing the stack.
   path_: string[] = [],
@@ -803,20 +803,17 @@ const sheet = async (
     // A chart's rows are the query its settings describe, so it reads, pages and
     // exports like any other sheet -- the picture is the page's job, not the API's.
     case "chart": {
+      const config = (docData(hand, sheet_id)[0] ?? {}) as Chart;
       let code: string;
       try {
-        code = chartSql(hand.doc().data[0] as unknown as Chart);
+        code = chartSql(config);
       } catch (err) {
         throw new HTTPException(400, { message: reason(err) });
       }
       return await executeSql(c, code, path_);
     }
     case "query":
-      return await querify(c, (docData(hand, sheet_id)[0] ?? {}) as Query, {
-        limit,
-        offset,
-        ...qs,
-      }, path_);
+      return await querify(c, (docData(hand, sheet_id)[0] ?? {}) as Query, path_);
     case "template":
       return bad(400, `A template is a listing, not a sheet with rows.`, {
         Expected: "a readable sheet",
@@ -1103,8 +1100,7 @@ const executeSql = async (
 
 const querify = async (
   c: Context,
-  { lang, code, args: _args = [] }: Query,
-  _reqQuery: Record<string, string>,
+  { lang, code }: Query,
   path_: string[] = [],
 ): Promise<Page> => {
   if (lang !== "sql") {
@@ -1150,10 +1146,25 @@ export const createToken = async (
 
 const sendVerificationEmail = async (email: string) => {
   const key = Deno.env.get(`RESEND_API_KEY`);
-  if (!key) return;
+  if (!key) {
+    bad(503, `This server cannot send email.`, {
+      Expected: "RESEND_API_KEY",
+      Received: "nothing",
+      Source: "the process environment",
+      Fix: "set RESEND_API_KEY and restart",
+    });
+  }
+  const unsent = (received: string) =>
+    bad(502, `The verification email was not sent.`, {
+      Expected: "Resend to accept it within 10 seconds",
+      Received: received,
+      Source: "api.resend.com",
+      Fix: "check RESEND_API_KEY and the sender domain, or try again if Resend is down",
+    });
   const token = await createToken(email);
   const res = await fetch("https://api.resend.com/emails", {
     method: "POST",
+    signal: AbortSignal.timeout(10_000),
     headers: {
       Authorization: `Bearer ${key}`,
       "Content-Type": "application/json",
@@ -1170,15 +1181,21 @@ const sendVerificationEmail = async (email: string) => {
         `?email=${encodeURIComponent(email)}` +
         `&token=${encodeURIComponent(token)}`,
     }),
-  });
-  if (!res.ok) {
-    console.log(`/password?email=${email}&token=${token}`);
-    console.error(
-      `Could not send verification email to ${email}:`,
-      res.status,
-      await res.text(),
-    );
+  }).catch((err) => unsent(reason(err)));
+  if (res.ok) return;
+  const answer = (await res.text().catch(reason)).slice(0, 200);
+  // The address is the only part of the request a caller picks, so a 422 is
+  // about the address. A 400 is also what Resend answers for a bad key, so that
+  // one has to name the field.
+  if (res.status === 422 || (res.status === 400 && answer.includes("`to`"))) {
+    bad(400, `Resend will not deliver to that address.`, {
+      Expected: "an address that takes mail, e.g. you@example.com",
+      Received: `${show(email)}, refused with ${res.status}: ${answer}`,
+      Source: "the email query parameter",
+      Fix: "check the spelling and sign up again",
+    });
   }
+  unsent(`${res.status}: ${answer}`);
 };
 
 // --- database
@@ -1264,7 +1281,7 @@ const cselect = async ({
       key: col.name,
     })),
   );
-  const [{ count }] = await sql`select count(*) ${from} ${where_}`;
+  const [{ count }] = await sql`select count(*)::int as count ${from} ${where_}`;
   return {
     data: [(cols as unknown as Row<Col>) ?? cols_, ...rows],
     count,
@@ -1539,7 +1556,7 @@ const peerUserMap = new Map<AM.PeerId, { auth: WsAuth; shim: WsSocketShim }>();
 // Per-document access for sync. sharePolicy only governs proactive announcements
 // in automerge-repo; explicit requests are enforced in the /library/sync message
 // path below, so both call this.
-export type Role = "owner" | "editor" | "viewer";
+type Role = "owner" | "editor" | "viewer";
 
 const DOCUMENT_ID_MAX = 128; // automerge ids are about 30 characters
 // Exported so a test can count the lookups a flood causes: one entry per distinct document id.
@@ -1652,7 +1669,7 @@ const peerIdentity = async (usr_id: string | null): Promise<{ name: string; colo
   const name = [...String(row?.name ?? "").trim()].slice(0, PEER_NAME_MAX).join("");
   return {
     name: name || "someone",
-    colour: "#" + [...digest.slice(0, 3)].map((b) => b.toString(16).padStart(2, "0")).join(""),
+    colour: "#" + hex(digest.slice(0, 3)),
   };
 };
 
@@ -1883,10 +1900,9 @@ app.get(
   }),
 );
 
-// Helper to verify WebSocket auth tokens
 // A share link is a JWT claiming one sheet at viewer level, so the read path is
 // the ordinary sync socket rather than a second, parallel way in.
-export type WsAuth = { usr_id: string | null; share: string | null };
+type WsAuth = { usr_id: string | null; share: string | null };
 
 // What a share-link password is proved against. The "link:" prefix
 // domain-separates it from hookSecret(), which derives every sender's signing
@@ -2277,7 +2293,8 @@ const ALERT_OK = () =>
 // copies, which is exactly how POLL_OK and ALERT_OK came to live here. The
 // net-http arm reads NET_METHODS and not 'GET': a feed polled with POST wrote
 // rows RUN_OF matched none of, so it read as never-run in freshness and could
-// not fail /status while it was dead.
+// not fail /status while it was dead. A signed delivery to a net-http sheet is a
+// POST too, and only a delivery's meta carries `scheme`.
 //
 // Searched rather than `case s.type when`, because a codex type is a prefix
 // (codex-db, codex-scrapsheets) and not one string to compare against. A codex
@@ -2286,7 +2303,7 @@ const ALERT_OK = () =>
 // this pair exists to prevent get made.
 const RUN_OF = () =>
   sql`case when s.type = 'alert' then n.method = 'ALERT'
-           when s.type = 'net-http' then n.method = any(${NET_METHODS as unknown as string[]})
+           when s.type = 'net-http' then n.method = any(${NET_METHODS as unknown as string[]}) and n.meta->>'scheme' is null
            when s.type like 'codex-%' then n.method = 'CODEX'
            when s.type = 'net-socket' then n.method = 'SOCKET'
            else true end`;
@@ -2624,10 +2641,9 @@ export const status = async (): Promise<Record<string, Record<string, number>>> 
 // Public, because an uptime check carries no bearer token. It answers grades and
 // no rows -- no ids, no names, no addresses -- though a grade is a ratio against
 // a limit named in this file, so a reader can invert one back to the count it
-// came from. 503 rather than 200 when any condition is below 1.0 now, usage
-// goals included, so a checker that reads only the status line still learns
-// the answer, and `deno task status` reads exactly that rather than deciding
-// again.
+// came from. 503 rather than 200 when any condition is below 1.0 now, so a
+// checker that reads only the status line still learns the answer, and
+// `deno task status` reads exactly that rather than deciding again.
 app.get("/status", async (c) => {
   const grades = await status();
   const failing = Object.values(grades).filter((series) => !(series["0"] >= 1));
@@ -2636,6 +2652,14 @@ app.get("/status", async (c) => {
 
 app.post("/signup", async (c) => {
   const { email } = c.req.query();
+  if (!/^[^\s@]+@[^\s@]+$/.test(email ?? "")) {
+    bad(400, `Signing up takes an email address.`, {
+      Expected: "?email=you@example.com",
+      Received: show(email ?? null),
+      Source: "the email query parameter",
+      Fix: "send the address the account is for",
+    });
+  }
   await sendVerificationEmail(email);
   return c.json(null, 200);
 });
@@ -4666,10 +4690,33 @@ const parquetRows = async (bytes: Uint8Array<ArrayBuffer>, source: string): Prom
     // An AsyncBuffer over the bytes already in hand: the reader takes the footer
     // off the end and then the pages the footer names, and every one of those
     // reads is a slice of these.
-    rows = await parquetReadObjects({
-      file: { byteLength: bytes.byteLength, slice: (start, end) => bytes.slice(start, end).buffer },
-    });
+    const file = {
+      byteLength: bytes.byteLength,
+      slice: (start: number, end?: number) => bytes.slice(start, end).buffer,
+    };
+    const metadata = await parquetMetadataAsync(file);
+    // One repeated value costs a few bytes however many rows hold it, so what
+    // the footer declares is bounded before any of it is decoded. A stored row
+    // is at least `{"":1},`, a stored cell `"":1,` and a list item `1,`, so
+    // rows, cells and items past this bound never fit BODY_CAP. Only a file of
+    // mostly empty nested lists, which declare values they do not store, could
+    // have fitted and is refused.
+    // TODO: A parquet file crafted with a false footer or page header is refused before it fills the server's memory.
+    // NOTE: Bound what the footer declares. Alternative: bound the page headers too. That does not close the crafted file: hyparquet writes an RLE run of any length past the count its page declares (5 bytes became 20 million items), and its thrift reader builds a list of any declared length out of a truncated footer. Closing it takes a decoder with its own bounds, or a decode in a process with a memory cap, which the serve task's permissions do not allow.
+    const held = metadata.row_groups.reduce((n, group) => n + Number(group.num_rows), 0);
+    const values = metadata.row_groups.flatMap((group) => group.columns)
+      .reduce((n, column) => n + Number(column.meta_data?.num_values ?? 0), 0);
+    if (held + values > BODY_CAP) {
+      bad(413, `This body means more rows than can be stored.`, {
+        Received: `${bytes.byteLength} bytes declaring ${held} rows and ${values} values`,
+        Limit: `${BODY_CAP} rows and values together, because a body is stored in ${BODY_CAP} bytes`,
+        Source: source,
+        Fix: "send a paged or filtered answer",
+      });
+    }
+    rows = await parquetReadObjects({ file, metadata });
   } catch (err) {
+    if (err instanceof HTTPException) throw err;
     // The codecs this reader has are snappy and none. gzip, zstd and brotli need
     // hyparquet-compressors, which is a second dependency for files this server
     // never writes, so the codec is named and the poll fails rather than 500ing.
@@ -5309,8 +5356,6 @@ const nextPage = (
   }
 };
 
-// Every write to this log trims behind itself, the failures included: a feed
-// that only ever fails used to grow until the first success trimmed it.
 /** The columns a body answered with, and the JSON type each carries: the keys
  * of the objects in an array, or of the one object, in name order. A body that
  * is not JSON, or is JSON of some other shape, has none. A key that is null
@@ -5422,6 +5467,8 @@ const rowKeys = (storing: Storing, body: string): string[] => {
   return [...keys].sort();
 };
 
+// Every write to this log trims behind itself, the failures included: a feed
+// that only ever fails used to grow until the first success trimmed it.
 const netRow = async (
   sheet_id: string,
   method: Method,
@@ -9904,7 +9951,7 @@ app.get("/net/:id", async (c) => {
 });
 
 app.post("/query", async (c) => {
-  return page(c)(await querify(c, await jsonBody(c) as unknown as Query, c.req.query()));
+  return page(c)(await querify(c, await jsonBody(c) as unknown as Query));
 });
 
 // --- codex (external databases)
@@ -10704,7 +10751,7 @@ const mcpTools: Record<string, McpTool> = {
       // A ref is not a way around the one sheet a key opens either. Refused on
       // the text, before the load, where the answer would be the creator's.
       assertKeyRefs(c, scanRefs(args.code).ids);
-      const { data, count } = await querify(c, { lang: "sql", code: args.code, args: [] }, {});
+      const { data, count } = await querify(c, { lang: "sql", code: args.code, args: [] });
       const [cols, ...rows] = data;
       return { cols: Object.values(cols), rows, count };
     },

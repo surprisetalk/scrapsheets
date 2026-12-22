@@ -282,6 +282,16 @@ Deno.test(async function allTests(t) {
       const unauthed = await mcp("", { jsonrpc: "2.0", id: 1, method: "ping" });
       assertEquals(unauthed.status, 401);
     }
+
+    // The count is a number whichever store the rows come from.
+    {
+      const hook = `net-hook:${automerge.create<Sheet>({ type: "net-hook", data: [] }).documentId}`;
+      await put(jwt, `/library/${hook}`, {});
+      await deliver(hook, "{}");
+      const params = { name: "read_sheet", arguments: {} };
+      const read = await post(jwt, `/mcp/${hook}`, { jsonrpc: "2.0", id: 1, method: "tools/call", params });
+      assertEquals(read.result.structuredContent.count, 1);
+    }
   });
 
   // An agent is something you hand a key to, not an account. The key reaches the MCP endpoint for its own sheet, an
@@ -1853,9 +1863,8 @@ Deno.test(async function allTests(t) {
         { name: "element", type: "INT64", repetition_type: "REQUIRED" },
       ],
     });
-    const body = new Uint8Array(writer.getBuffer());
+    const nested = new Uint8Array(writer.getBuffer());
 
-    const stamp = Math.floor(Date.now() / 1000);
     const key = await crypto.subtle.importKey(
       "raw",
       new TextEncoder().encode(await hookSecret(id)),
@@ -1863,21 +1872,49 @@ Deno.test(async function allTests(t) {
       false,
       ["sign"],
     );
-    const prefix = new TextEncoder().encode(`${stamp}\n${target}\n`);
-    const message = new Uint8Array(prefix.length + body.length);
-    message.set(prefix);
-    message.set(body, prefix.length);
-    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, message));
-    const sig = `t=${stamp},v2=${Array.from(mac).map((b) => b.toString(16).padStart(2, "0")).join("")}`;
-
-    const res = await app.request(target, {
-      method: "POST",
-      headers: new Headers({ "Content-Type": "application/vnd.apache.parquet", "scrapsheets-signature": sig }),
-      body,
-    });
+    const send = async (body: Uint8Array<ArrayBuffer>) => {
+      const stamp = Math.floor(Date.now() / 1000);
+      const prefix = new TextEncoder().encode(`${stamp}\n${target}\n`);
+      const message = new Uint8Array(prefix.length + body.length);
+      message.set(prefix);
+      message.set(body, prefix.length);
+      const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, message));
+      const sig = `t=${stamp},v2=${Array.from(mac).map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+      return await app.request(target, {
+        method: "POST",
+        headers: new Headers({ "Content-Type": "application/vnd.apache.parquet", "scrapsheets-signature": sig }),
+        body,
+      });
+    };
+    const res = await send(nested);
     assertEquals(res.status, 200, `a nested BigInt must not crash the delivery door: ${await res.text()}`);
     const [row] = await sql`select body from net where sheet_id = ${id} order by net_id desc limit 1`;
     assertEquals(JSON.parse(row.body), [{ tags: ["9007199254740993", 2] }, { tags: [3] }]);
+
+    // One repeated value is a few bytes however many rows hold it, so the count
+    // the footer declares is refused before a row of it is decoded: as rows,
+    // and as one row whose list holds them all.
+    const flat = new ByteWriter();
+    parquetWrite({ writer: flat, columnData: [{ name: "n", data: new Int32Array(BODY_CAP) }] });
+    const list = new ByteWriter();
+    parquetWrite({
+      writer: list,
+      columnData: [{ name: "tags", data: [new Array(BODY_CAP).fill(1)] }],
+      schema: [
+        { name: "root", num_children: 1 },
+        { name: "tags", repetition_type: "REQUIRED", converted_type: "LIST", num_children: 1 },
+        { name: "list", repetition_type: "REPEATED", num_children: 1 },
+        { name: "element", type: "INT32", repetition_type: "REQUIRED" },
+      ],
+    });
+    for (const [bomb, rows] of [[flat, BODY_CAP], [list, 1]] as const) {
+      const bytes = new Uint8Array(bomb.getBuffer());
+      assert(bytes.length < BODY_CAP / 10, `the file itself is small: ${bytes.length} bytes`);
+      const refused = await send(bytes);
+      const text = await refused.text();
+      assertEquals(refused.status, 413, text);
+      assert(text.includes(`declaring ${rows} rows and ${BODY_CAP} values`), `refused off the footer, got: ${text}`);
+    }
   });
 
   await t.step("A key pasted into a cell is not published by accident", async () => {
@@ -3177,6 +3214,15 @@ Deno.test(async function allTests(t) {
     await put(jwt, `/library/table:${bare.documentId}`, {});
     const conn = automerge.create<Sheet>({ type: "codex-db", data: [] });
     await put(jwt, `/library/codex-db:${conn.documentId}`, {});
+    const bareChart = automerge.create({ type: "chart" } as unknown as Sheet);
+    await put(jwt, `/library/chart:${bareChart.documentId}`, {});
+    const { usr_id } = await usr("nul@example.com");
+    const [lostChart] = await sql`
+      insert into sheet (type, doc_id, name, created_by, row_0)
+      values ('chart', ${`ghost-${crypto.randomUUID().replaceAll("-", "")}`}, 'lost', ${usr_id}, ${sql.json({})})
+      returning sheet_id
+    `;
+    await sql`insert into sheet_usr (sheet_id, usr_id, role) values (${lostChart.sheet_id}, ${usr_id}, 'owner')`;
     const form = new FormData();
     form.set("file", "a,b\n1,2");
     const json = (body: unknown) => ({ body: JSON.stringify(body), type: "application/json" });
@@ -3195,6 +3241,8 @@ Deno.test(async function allTests(t) {
         ["POST", "/import/csv", { body: "x", type: "multipart/form-data" }, 400, "multipart"],
         ["POST", "/import/csv", { body: form }, 400, "text field"],
         ["GET", `/sheet/table:${bare.documentId}`, {}, 400, "no rows in it"],
+        ["GET", `/sheet/chart:${bareChart.documentId}`, {}, 400, "no rows in it"],
+        ["GET", `/sheet/${lostChart.sheet_id}`, {}, 404, "no document"],
         ["POST", `/codex-db/${conn.documentId}`, json({ a: 1 }), 400, "dsn"],
         ["POST", `/codex-db/${conn.documentId}`, json({ dsn: "postgresql://u:p@nope.invalid:5432/db" }), 200, ""],
         ["GET", `/codex/codex-db:${conn.documentId}`, {}, 502, "did not answer"],
@@ -4293,6 +4341,15 @@ Deno.test(async function allTests(t) {
     assertEquals(gone.meta.shape_change, { added: [], dropped: ["extra", "id", "name"], retyped: [] });
     await pollFeed(feedId, fetcher, at + 244_000);
     assertEquals((await newest()).meta.shape_change, undefined, "and nothing is compared against no shape");
+
+    // A signed delivery to the same sheet is a row of its log and not a poll:
+    // it carries no status, so counting it graded a healthy feed as failing.
+    const polls = "Every net-http poll in the past hour returned 2xx in the shape the feed had before.";
+    const graded = (await status())[polls]["0"];
+    assertEquals(await failures(), 0);
+    assertEquals((await deliver(feedId, `[{"id":3}]`)).status, 200);
+    assertEquals(await failures(), 0, "a delivery is not a failed poll");
+    assertEquals((await status())[polls]["0"], graded, "and moves no poll grade");
   });
 
   // A host with no validators answered the same body every poll and every
