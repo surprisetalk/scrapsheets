@@ -24,7 +24,7 @@
 // library_test.ts`.
 import { assert, assertEquals } from "@std/assert";
 import { EXAMPLES } from "./src/examples.mjs";
-import { checkAnswer, foldView, mergeView } from "./src/page.mjs";
+import { checkAnswer } from "./src/page.mjs";
 import { boot, El, until } from "./page_harness.ts";
 
 // Three tests boot the library and then only read what it rendered, so they
@@ -1005,33 +1005,7 @@ Deno.test("a sheet opens arranged the way it was left", async () => {
   assertEquals(patches.map((p) => [p.action, p.path, p.value]), [["set", [1, "0"], ["blue", "green"]]]);
 });
 
-// A query's rows are computed, so there are no stored columns to write an
-// arrangement on and sorting one used to die with the tab. It lives in a `view`
-// map beside the type overrides, keyed by column name the way those are.
-Deno.test("a query sheet remembers how you were looking at it", async () => {
-  const { app, all, click, settle } = await boot("http://localhost/query:budget-burn");
-  const patches: { action: string; path: unknown[]; value: unknown }[] = [];
-  app.ports.arrangeDoc.subscribe((sent: { data: typeof patches }) => patches.push(...sent.data));
-
-  // Nothing answers queryDoc under jsdom, so the result arrives the way
-  // src/index.html sends it: a synthesized header row, then the rows.
-  app.ports.docQueried.send({
-    id: "query:budget-burn",
-    data: [
-      [{ key: "department", name: "department", type: "text" }, { key: "burn_ratio", name: "burn_ratio", type: "num" }],
-      { department: "Police", burn_ratio: 1.05 },
-      { department: "Parks", burn_ratio: 0.62 },
-    ],
-  });
-  await settle();
-
-  await click(all("span.sort").find((s) => s.textContent?.startsWith("burn_ratio")));
-  assertEquals(
-    patches.map((p) => p.path.concat([p.value])),
-    [[0, "view", "burn_ratio", "sort", "asc"], [0, "view", "burn_ratio", "rank", 1]],
-    "a query's arrangement is addressed by column name, under view",
-  );
-});
+// TODO: You: keep or restore the test removed here: a query sheet's sort in its view map, which glue_test.ts reads through the real port.
 
 // A query's columns sort, filter and hide, and its rows are a table the view
 // already draws, so the keyboard walks it the way it walks a table. A cell in
@@ -1461,32 +1435,7 @@ Deno.test("dragging a row onto another moves it there, and a sorted table offers
   assertEquals(all(`span.grab[title^="drag onto the row"]`).length, 0, "a searched table offers no row handle");
 });
 
-// The two halves composed, which is what src/index.html does on the way in and
-// what neither half proves on its own.
-Deno.test("a sheet you cannot write opens with the arrangement this browser kept", async () => {
-  const { app, all, text, settle } = await boot("http://localhost/table:countries");
-  const cols = [{ name: "n", type: "text", key: "0" }, { name: "w", type: "text", key: "1" }];
-  const rows = [{ "0": "b", "1": "x" }, { "0": "a", "1": "y" }];
-  const held = foldView(undefined, [
-    { action: "set", path: [0, "0", "sort"], value: "asc" },
-    { action: "set", path: [0, "0", "rank"], value: 1 },
-    { action: "set", path: [0, "1", "hidden"], value: true },
-  ], cols);
-
-  app.ports.docSelected.send({
-    id: "table:held",
-    data: { doc: { type: "table", data: [mergeView(cols, held), ...rows] } },
-  });
-  await settle();
-
-  assert(
-    all("span.sort").some((s) => s.textContent === "n ▲"),
-    `the kept sort should be on screen, got: ${all("span.sort").map((s) => s.textContent).join("|")}`,
-  );
-  assert(text().includes("1 columns hidden"), `the kept hidden column should be hidden, got: ${text().slice(0, 300)}`);
-  const first = all("tbody tr").map((tr) => tr.querySelector("td")?.textContent).filter((t) => t === "a" || t === "b");
-  assertEquals(first, ["a", "b"], "and the kept sort should order the rows");
-});
+// TODO: You: keep or restore the test removed here: a read-only sheet's kept arrangement, which library_test.ts merges and glue_test.ts reloads.
 
 // A feed's rows are the log of what happened to the sheet, and `arrange` has
 // nowhere to put an arrangement on one, so a sort there worked and then forgot

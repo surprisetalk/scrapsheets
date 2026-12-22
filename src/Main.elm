@@ -71,7 +71,6 @@ port module Main exposing
     , maxFuzzyPairs
     , maxFuzzyRows
     , movePatch
-    , moveSelection
     , nameClash
     , nearDuplicates
     , nextSortOrder
@@ -184,15 +183,6 @@ clampIndex bounds idx =
     { x = clamp 0 bounds.maxX idx.x
     , y = clamp 1 (max 1 bounds.maxY) idx.y
     }
-
-
-moveSelection : TableBounds -> Int -> Int -> Index -> Rect
-moveSelection bounds dx dy current =
-    let
-        newIdx =
-            clampIndex bounds { x = current.x + dx, y = current.y + dy }
-    in
-    Rect newIdx newIdx
 
 
 {-| A plain click drops every other key; shift keeps them. A key that is already

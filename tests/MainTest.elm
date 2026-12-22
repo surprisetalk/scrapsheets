@@ -208,40 +208,8 @@ suite =
                             |> Expect.equal [ Ok [ ( 1, "focus-cell" ) ], Ok [ ( 1, "focus-pin" ), ( 2, "focus-cell" ) ], Ok [] ]
                  ]
                 )
-            , describe "moveSelection"
-                [ test "moves right within bounds" <|
-                    \_ ->
-                        moveSelection { maxX = 5, maxY = 10 } 1 0 { x = 2, y = 5 }
-                            |> Expect.equal { a = { x = 3, y = 5 }, b = { x = 3, y = 5 } }
-                , test "moves down within bounds" <|
-                    \_ ->
-                        moveSelection { maxX = 5, maxY = 10 } 0 1 { x = 2, y = 5 }
-                            |> Expect.equal { a = { x = 2, y = 6 }, b = { x = 2, y = 6 } }
-                , test "moves left within bounds" <|
-                    \_ ->
-                        moveSelection { maxX = 5, maxY = 10 } -1 0 { x = 2, y = 5 }
-                            |> Expect.equal { a = { x = 1, y = 5 }, b = { x = 1, y = 5 } }
-                , test "moves up within bounds" <|
-                    \_ ->
-                        moveSelection { maxX = 5, maxY = 10 } 0 -1 { x = 2, y = 5 }
-                            |> Expect.equal { a = { x = 2, y = 4 }, b = { x = 2, y = 4 } }
-                , test "clamps move at right edge" <|
-                    \_ ->
-                        moveSelection { maxX = 5, maxY = 10 } 1 0 { x = 5, y = 5 }
-                            |> Expect.equal { a = { x = 5, y = 5 }, b = { x = 5, y = 5 } }
-                , test "clamps move at left edge" <|
-                    \_ ->
-                        moveSelection { maxX = 5, maxY = 10 } -1 0 { x = 0, y = 5 }
-                            |> Expect.equal { a = { x = 0, y = 5 }, b = { x = 0, y = 5 } }
-                , test "clamps move at top edge" <|
-                    \_ ->
-                        moveSelection { maxX = 5, maxY = 10 } 0 -1 { x = 2, y = 1 }
-                            |> Expect.equal { a = { x = 2, y = 1 }, b = { x = 2, y = 1 } }
-                , test "clamps move at bottom edge" <|
-                    \_ ->
-                        moveSelection { maxX = 5, maxY = 10 } 0 1 { x = 2, y = 10 }
-                            |> Expect.equal { a = { x = 2, y = 10 }, b = { x = 2, y = 10 } }
-                ]
+
+            -- TODO: You: keep or restore the test removed here: moveSelection, which only its tests called. clampIndex has its own.
             , describe "nextSortOrder"
                 [ test "Nothing -> Ascending" <|
                     \_ ->
@@ -256,18 +224,8 @@ suite =
                         nextSortOrder (Just Descending)
                             |> Expect.equal Nothing
                 ]
-            , describe "xy helper"
-                [ test "creates index with x and y" <|
-                    \_ ->
-                        xy 3 7
-                            |> Expect.equal { x = 3, y = 7 }
-                ]
-            , describe "rect helper"
-                [ test "creates rect from four coordinates" <|
-                    \_ ->
-                        rect 1 2 3 4
-                            |> Expect.equal { a = { x = 1, y = 2 }, b = { x = 3, y = 4 } }
-                ]
+
+            -- TODO: You: keep or restore the test removed here: xy and rect, one-line constructors that the drop and nudge tests build with.
             , describe "normalizeRect"
                 [ test "normalizes rect with a < b" <|
                     \_ ->
@@ -549,11 +507,8 @@ suite =
                     \_ ->
                         rectToIndices { a = { x = 2, y = 3 }, b = { x = 2, y = 3 } }
                             |> Expect.equal [ { x = 2, y = 3 } ]
-                , test "converts 2x2 rect to list" <|
-                    \_ ->
-                        rectToIndices { a = { x = 1, y = 1 }, b = { x = 2, y = 2 } }
-                            |> List.length
-                            |> Expect.equal 4
+
+                -- TODO: You: keep or restore the test removed here: the length of a 2x2 rect's cells, which the row-major test lists.
                 , test "handles reversed rect" <|
                     \_ ->
                         rectToIndices { a = { x = 2, y = 2 }, b = { x = 1, y = 1 } }
