@@ -1557,6 +1557,16 @@ Deno.test(async function allTests(t) {
         const wide = (await history2())[0];
         assertEquals([wide.status, wide.rows, wide.truncated], ["firing", 3, true], String(wide.error));
         assertEquals((wide.matched as unknown[]).length, 2);
+
+        // A change condition cannot tell what is new among rows it did not keep, and says how many it did.
+        alert2.change((d: { data: [{ when: string }] }) => {
+          d.data[0].when = "added";
+        });
+        clock += 120_000;
+        await pollAlert(`alert:${alert2.documentId}`, send, clock);
+        const refused = (await history2())[0];
+        assertEquals(refused.status, "error");
+        assert(String(refused.error).includes("3 rows, of which the first 2 fit"), String(refused.error));
       }
 
       // A destination that is a url is posted to rather than mailed. Slack,

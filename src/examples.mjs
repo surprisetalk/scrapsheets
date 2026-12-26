@@ -3061,7 +3061,7 @@ const meterReads = Table(
 const QUERIES = {
   // LYBUNT: gave Last Year But Unfortunately Not This. The list is defined by an
   // absence, so it comes from a having clause over the last gift date rather
-  // than from any row — and max_text(), because AlaSQL's max() drops a date held
+  // than from any row — and max_text(), because max() drops a date held
   // as text and would answer with nothing at all.
   "query:lybunt": {
     name: "lapsed donors",

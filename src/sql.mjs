@@ -3168,7 +3168,7 @@ export const cohortSql = ({ source, date, key, value = "", grain }) => {
     ["key column", key, named],
     ["value column", value, [...named, date, key]],
   ]);
-  // `min_text` and not `min`: AlaSQL's `min` drops text and a date column reaches
+  // `min_text` and not `min`: `min` drops text and a date column reaches
   // the engine as the ISO text it is stored as, so the first period a key appears
   // in would be null for every key.
   const first =
@@ -3219,7 +3219,7 @@ export const rfmSql = ({ source, date, key, value, buckets }) => {
     ["key column", key, [...named, date]],
     ["value column", value, [...named, date, key]],
   ]);
-  // `max_text` and not `max`: AlaSQL's `max` drops text, and a date reaches the
+  // `max_text` and not `max`: `max` drops text, and a date reaches the
   // engine as its ISO text.
   const each =
     `select ${who}, max_text(${when}) as last_seen, count(*) as orders, round(sum(${amount}), 2) as ${amount} from ${source} group by ${who}`;

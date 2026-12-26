@@ -6361,8 +6361,7 @@ const sendAlertUrl = async (
       // no one shape to send it.
       : host === "webhook.office.com" || host.endsWith(".webhook.office.com")
       ? { "@type": "MessageCard", "@context": "https://schema.org/extensions", text: line }
-      // The rows the run itself keeps, which is the most it can say about a run
-      // anyway: past that the run is marked truncated and says so.
+      // At most ALERT_ROWS rows. The run log keeps fewer when they pass BODY_CAP, and marks that run truncated.
       : { sheet: sheet_id, name, rows: rows.slice(0, ALERT_ROWS) };
     const res = await fetcher(to, { "Content-Type": "application/json" }, "POST", JSON.stringify(body));
     if (res.ok) return "sent";
@@ -6600,7 +6599,7 @@ export const pollAlertSheet = async (
         explain(
           `This run matched more than the ${ALERT_ROWS} rows or 1 MB an alert keeps, so it cannot tell which are ${when}.`,
           {
-            Received: `${rows.length} rows`,
+            Received: `${rows.length} rows, of which the first ${matched.length} fit`,
             Expected: `at most ${ALERT_ROWS} rows and 1 MB on this run and the run before`,
             Source: `when = ${when} on ${sheet_id}`,
             Fix: "narrow the query, or fire on rows",
