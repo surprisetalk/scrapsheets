@@ -318,8 +318,8 @@ Deno.test("every bundled example runs, in both engines, with the same answer", (
   const stateOf = (zip: string) =>
     first.loaded["table:zip-ranges"].filter((r) => r.zip_low! <= zip && zip <= r.zip_high!).map((r) => r.state);
   assertEquals(
-    ["201", "733", "055", "885", "008", "009", "398"].map(stateOf).flat(),
-    ["VA", "TX", "MA", "TX", "VI", "PR", "GA"],
+    ["201", "733", "055", "885", "008", "009", "398", "005", "569"].map(stateOf).flat(),
+    ["VA", "TX", "MA", "TX", "VI", "PR", "GA", "NY", "DC"],
   );
   const states = first.loaded["query:state-crosswalk"].map((row) => row.code);
   assertEquals(states.length, new Set(states).size, "query:state-crosswalk answers one row per state");
@@ -394,6 +394,12 @@ Deno.test("a query is one select of data, and no text in it reaches the engine a
         `select cast(x as ["+(${run})+"]) as k from ?`,
         `create function f as \`\`function(){${run}}\`\``,
         "select new Date() as k",
+        // An aggregate's call is put in brackets after it is read, so it is read all the same.
+        `select min(year([\\]+(${run})//])) as k from ?`,
+        `select max(\`x"](1)+(${run})//\`(x)) as k from ?`,
+        `select sum(abs(\`\`${run}\`\`)) as k from ?`,
+        "select min(abs(x->toUpperCase())) as k from ?",
+        "select x from ? group by x having max(len(x->toUpperCase())) > 0",
         "select extend(o, o) as k from ?",
         "select 1 as k; select 2 as k",
         "set @a = 1",
@@ -448,9 +454,11 @@ Deno.test("a query is one select of data, and no text in it reaches the engine a
     );
     // An arrow reads what the data holds, and nothing the language put there.
     assertEquals(
-      ask("select o->b->0->c as c, o->('b')->length as n, o->constructor as k, x->0 as f, o->none->way as w from ?")
+      ask(
+        "select o->b->0->c as c, o->('b')->length as n, o->constructor as k, x->0 as f, o->none->way as w, date(1)->toString as d from ?",
+      )
         .data,
-      [{ c: 7, n: 1, k: undefined, f: "a", w: undefined }],
+      [{ c: 7, n: 1, k: undefined, f: "a", w: undefined, d: undefined }],
       name,
     );
   }
@@ -1061,6 +1069,9 @@ Deno.test("a query reads the same dates whatever zone its host is in, in both en
     ["date_trunc('hour', 'Sun, 16 Aug 2026 10:00:00 GMT')", "2026-08-16T10:00:00.000Z"],
     ["date_trunc('hour', '2026-08-16 10:00:00 EST')", "2026-08-16T15:00:00.000Z"],
     ["date_trunc('hour', '1/2/2026 10:00 PM')", "2026-01-02T22:00:00.000Z"],
+    ["date_trunc('hour', '8/16/2026 10:00 AM -0500')", "2026-08-16T15:00:00.000Z"],
+    ["date_trunc('hour', '2026-08-16 10:00 PM+02:00')", "2026-08-16T20:00:00.000Z"],
+    ["date_trunc('hour', '2026-08-16 10:00 -5')", "2026-08-16T15:00:00.000Z"],
     ["fiscal_year('2026-10-01T00:00:00', 10)", 2027],
     ["year('2026-01-01')", 2026],
     ["year('1/1/2026')", 2026],
@@ -1075,11 +1086,19 @@ Deno.test("a query reads the same dates whatever zone its host is in, in both en
     ["year(null)", null],
     ["date('2026-01-01 00:30:00')", "2026-01-01T00:30:00.000Z"],
     ["date('20260102')", "2026-01-02T00:00:00.000Z"],
+    ["Date('2026-01-01')", "2026-01-01T00:00:00.000Z"],
+    // As text a date is its ISO spelling, and it still subtracts.
+    ["date('2026-01-01') || ''", "2026-01-01T00:00:00.000Z"],
+    ["cast(date('2026-01-01') as string)", "2026-01-01T00:00:00.000Z"],
+    ["dateadd(day, 1, date('2026-01-01')) || ''", "2026-01-02T00:00:00.000Z"],
+    ["date('2026-01-03') - date('2026-01-01')", 172800000],
     ["DATE_ADD('2026-01-01 00:30:00', 1000)", "2026-01-01T00:30:01.000Z"],
     ["subdate('2026-01-01 00:30:00', 1000)", "2026-01-01T00:29:59.000Z"],
     ["dateadd(month, 1, '2026-03-01 00:30:00')", "2026-04-01T00:30:00.000Z"],
     ["dateadd(day, 1, '2026-03-01 00:30:00')", "2026-03-02T00:30:00.000Z"],
     ["datediff(hour, '2026-01-01', '2026-01-01 05:00:00')", 5],
+    ["datediff(second, '1950-01-01', '2026-01-01')", 2398377600],
+    ["datediff(millisecond, '2026-01-01', '2026-02-01')", 2678400000],
     ["cast('2026-01-01' as date)", "26.01.01"],
     ["cast('2026-01-01' as datetime)", "2026.01.01 00:00:00.000"],
     ["hour(cast('2026-01-01 07:00:00' as datetime))", 7],
@@ -1138,11 +1157,14 @@ Deno.test("the page engine still needs min_text(), and still has the UDFs", () =
       engine(
         `select json_extract('{"a":1}', 'constructor.name') a, json_extract('[1]', 'map') b,
                 json_extract('{"a":1}', 'valueOf[0]') c, json_extract('{"xs":[10,{"y":20}]}', '$.xs[1].y') d,
-                json_extract('{"a":{"constructor":3}}', 'a.constructor') e`,
+                json_extract('{"a":{"constructor":3}}', 'a.constructor') e, json_extract('[[1,2],[3]]', '$[1]') f,
+                json_extract('[1,2]', '$[1]') g, json_extract('[[1,2],[3]]', '$[0][1]') h`,
       ).data,
-      [{ a: null, b: null, c: null, d: 20, e: 3 }],
+      [{ a: null, b: null, c: null, d: 20, e: 3, f: [3], g: 2, h: 2 }],
       name,
     );
+    for (const call of ["datediff(dd, '2026-01-01', '2026-03-01')", "dateadd(mm, 1, '2026-03-01')"])
+      assertThrows(() => engine(`select ${call} as v`), Error, "unit received string", `${name}: ${call}`);
     // A month, a quarter or a year later is the same day, or the last one the month has.
     const later = engine(
       `select date_add('month', 1, '2026-01-31T09:30:00Z') m, date_add('month', -1, '2024-03-31') b,
@@ -1366,6 +1388,31 @@ Deno.test("min() and max() over a text column answer, in both engines", () => {
     const plain = scanRefs("select min(code) from @table:t");
     const bare = planQuery(plain.sql, plain.cells, { "table:t": rows }, one);
     assertEquals(engine(bare.sql, [{ "table:t": rows }]).data, [{ "min_text(code)": "dz" }], name);
+  }
+});
+
+Deno.test("an aggregate over a call skips the rows the call answers no value for, in both engines", () => {
+  const days = ["2026-03-05", "", "2026-06-01"];
+  const orders = [days, ["", ...days], [null, ...days], [...days, undefined]].map((ds) => ds.map((d) => ({ d })));
+  for (const [name, engine] of engines) {
+    for (const rows of orders) {
+      const ask = (sql: string) => engine(sql, [rows]) as { columns: { columnid: string }[]; data: Row[] };
+      const { columns, data } = ask(
+        `select min(year(d)), max(month(d)), sum(month(d)), avg(month(d)), count(month(d)), min(date(d)) || '' as day,
+                min(datediff(day, d, '2026-06-02')) as gap
+         from ? group by 1 having min(month(d)) = 3 order by sum(month(d))`,
+      );
+      assertEquals(columns.map((c) => c.columnid), [
+        "MIN(YEAR(d))",
+        "MAX(MONTH(d))",
+        "SUM(MONTH(d))",
+        "AVG(MONTH(d))",
+        "COUNT(MONTH(d))",
+        "day",
+        "gap",
+      ]);
+      assertEquals(data.map((row) => Object.values(row)), [[2026, 6, 9, 4.5, 2, "2026-03-05T00:00:00.000Z", 1]], name);
+    }
   }
 });
 

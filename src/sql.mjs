@@ -124,7 +124,7 @@ const DAY = 86400000;
 // ECMAScript reads a date-time with no zone as local time, so a text that names none is given UTC. AlaSQL's DATE() takes
 // 20260816, and its cast(x as datetime) writes dots.
 const ISO = /^(\d{4})([-.]?)(\d\d)\2(\d\d)(?:[T ](\d\d:\d\d(?::\d\d(?:\.\d+)?)?))?$/i;
-const ZONED = /(?:\d ?Z|\b(?:GMT|UTC?|[ECMP][SD]T)\b.*|:\d\d(?:\.\d+)? ?[-+]\d\d(?::?\d\d)?)$/i;
+const ZONED = /(?:\d ?Z|\b(?:GMT|UTC?|[ECMP][SD]T)\b.*|:\d\d(?:\.\d+)?(?: ?[AP]M)? ?[-+]\d\d?(?::?\d\d)?)$/i;
 const instant = (text) => {
   const t = text.trim(), iso = ISO.exec(t);
   if (iso) return new Date(`${iso[1]}-${iso[3]}-${iso[4]}T${iso[5] ?? "00:00"}Z`);
@@ -2609,11 +2609,15 @@ const refuseClash = (seen, label) => {
   }
 };
 
+const CONDITION = /[<>=]|\b(?:and|or|not|like|in|between|is)\b/gi;
+
 // The terms of a clause's text: cut at every top-level + - comparison sign, `not`, `like`, `in` and
 // `between`, then peeled by termsOf. A term that is not a bare column, a convert() call or a wrapped sum of
 // them (a scalar multiple, a literal, a function) has no currency here. `and` / `or` start a new group,
 // which the caller checks apart, except the `and` of a `between`. A group that is one parenthesised
-// condition is read again from inside, and an `in (a, b)` list is one term per item.
+// condition is read again from inside, and an `in (a, b)` list is one term per item. A term that is a bracketed
+// condition answers true or false, which has no currency, so it is groups of its own. A `case` answers one of its
+// values, whatever its whens compare, so it is no condition.
 const clauseGroups = (text, hops = 0) => {
   if (hops > SELECT_DEPTH) {
     throw new Error(explain(`This condition nests brackets deeper than ${SELECT_DEPTH}.`, {
@@ -2665,11 +2669,17 @@ const clauseGroups = (text, hops = 0) => {
       const term = text.slice(cuts[k][0] + cuts[k][1], cuts[k + 1][0]).trim();
       const td = topLevel(term);
       if (term.startsWith("(") && closeAt(term, td, 0) === term.length - 1 && !/^\(\s*select\b/i.test(term)) {
-        terms.push(
-          ...splitAt(term, td, 1, term.length - 1, td[0] + 1).flatMap(([a, b]) =>
-            termsOf(`(${term.slice(a, b).trim()})`, 0)
-          ),
-        );
+        for (const [a, b] of splitAt(term, td, 1, term.length - 1, td[0] + 1)) {
+          let item = term.slice(a, b).trim();
+          for (let i = 0; i < SELECT_DEPTH && item[0] === "("; i++) {
+            if (closeAt(item, topLevel(item), 0) !== item.length - 1) break;
+            item = item.slice(1, -1).trim();
+          }
+          const [before, ...cases] = blankStrings(item).split(/\bcase\b/i);
+          const outside = cases.length ? `${before} ${cases.at(-1).split(/\bend\b/i).at(-1)}` : before;
+          if (findAt(outside, topLevel(outside), CONDITION, 0)) out.push(...clauseGroups(item, hops + 1));
+          else terms.push(...termsOf(`(${item})`, 0));
+        }
       } else { terms.push(...termsOf(term, 0)); }
     }
     out.push(terms);
@@ -3367,7 +3377,7 @@ const PARTS = [
 const SELECTORS = ["PROP", "CHILD", "AS", "RETURN"];
 const walksOnly = ({ selectors = [] }) =>
   selectors.every(({ srchid, args }) => SELECTORS.includes(srchid) && !(srchid === "AS" && args[0] === "params"));
-const checkParts = (ast, kinds) => {
+const checkParts = (ast, kinds, UniOp) => {
   const refuse = (what, fix) => {
     throw new Error(explain(`A query cannot hold ${what}.`, {
       Expected: "one select or search statement, made of names, literals, operators and functions",
@@ -3421,6 +3431,12 @@ const checkParts = (ast, kinds) => {
       if (kind === "StringValue" && name === "value") continue;
       left.push(["", name], [name, value]);
     }
+    // AlaSQL's sum(), min() and max() of a call test the call's first argument for a blank, not its answer. In brackets
+    // the answer is tested, and the column keeps its name.
+    if (kind === "AggrValue" && kinds.get(node.expression?.constructor) === "FuncValue") {
+      const right = node.expression;
+      node.expression = Object.defineProperty(new UniOp({ right }), "toString", { value: () => right.toString() });
+    }
   }
 };
 const NAMES = ["as", "columnid"];
@@ -3433,7 +3449,7 @@ const confine = (alasql) => {
     for (const name of Object.keys(alasql.vars)) if (name !== "params") delete alasql.vars[name];
     alasql.sets = [];
     const ast = parse(sql);
-    checkParts(ast, kinds);
+    checkParts(ast, kinds, yy.UniOp);
     return ast;
   };
   // scanRefs blanks every comment, and AlaSQL's own pass for it reads one inside a quoted name.
@@ -3470,6 +3486,8 @@ const confine = (alasql) => {
   // Every source and target that is a file, a URL or a table, and the one function that writes to its argument.
   for (const bag of [alasql.from, alasql.into]) for (const name of Object.keys(bag)) delete bag[name];
   delete alasql.stdfn.EXTEND;
+  // JavaScript's own Date, which ignores its argument when it is called. Without it, Date(x) is date(x).
+  delete alasql.fn.Date;
   for (const bag of [alasql.from, alasql.fn, alasql.aggr, alasql.stdfn, alasql.stdlib, alasql.vars])
     Object.setPrototypeOf(bag, null);
 };
@@ -4471,9 +4489,20 @@ export const register = (alasql) => {
   fn.soundex = (s) => soundex(str("soundex", 1, s));
 
   // Dates, all UTC. AlaSQL's own keep their names and answers, read through date(). A blank answers a blank.
-  const std = alasql.stdfn, { CONVERT, DATEADD, DATEDIFF, DATE_ADD, DATE_SUB } = std;
-  const read = (name, v, answer) =>
-    v === undefined ? undefined : absent(v) ? null : answer(date(name.toLowerCase(), v));
+  const std = alasql.stdfn, { CONVERT, DATE_ADD, DATE_SUB } = std;
+  // As text a date is its ISO spelling, never the host's zone. On a prototype, so `->` cannot read the function.
+  const iso = Object.create(Date.prototype, {
+    toString: {
+      value() {
+        return this.toJSON() ?? "Invalid Date";
+      },
+    },
+  });
+  const read = (name, v, answer) => {
+    if (absent(v)) return v === undefined ? undefined : null;
+    const got = answer(date(name.toLowerCase(), v));
+    return got instanceof Date ? Object.setPrototypeOf(got, iso) : got;
+  };
   const parts = {
     YEAR: (d) => d.getUTCFullYear(),
     MONTH: (d) => d.getUTCMonth() + 1,
@@ -4491,13 +4520,24 @@ export const register = (alasql) => {
   std.CURDATE = std.CURRENT_DATE = () => new Date().toISOString().slice(0, 10);
   std.DATE_ADD = std.ADDDATE = (v, ms) => read("date_add", v, (d) => DATE_ADD(d, ms));
   std.DATE_SUB = std.SUBDATE = (v, ms) => read("date_sub", v, (d) => DATE_SUB(d, ms));
-  std.DATEADD = (period, n, v) =>
-    read("dateadd", v, (d) => {
-      const u = period.toLowerCase();
-      return ["year", "quarter", "month"].includes(u) ? shift(u, n, d) : DATEADD(u, n, d);
-    });
-  std.DATEDIFF = (period, a, b) =>
-    read("datediff", a, (from) => read("datediff", b, (to) => DATEDIFF(period, from, to)));
+  const span = (name, period) => {
+    const ms = std.INTERVAL(1, str(name, "unit", period));
+    if (ms) return ms;
+    const known = [...UNITS, "millisecond"].join(", ");
+    throw fail(`${name}() unit`, known, show(period), `use one of: ${known}`);
+  };
+  std.DATEADD = (period, n, v) => {
+    const ms = span("dateadd", period), u = period.toLowerCase();
+    return read(
+      "dateadd",
+      v,
+      (d) => ["year", "quarter", "month"].includes(u) ? shift(u, n, d) : new Date(d.getTime() + n * ms),
+    );
+  };
+  std.DATEDIFF = (period, a, b) => {
+    const ms = span("datediff", period);
+    return read("datediff", a, (from) => read("datediff", b, (to) => Math.trunc((to - from) / ms)));
+  };
   std.CONVERT = (v, to) => {
     const type = to.dbtypeid?.toUpperCase();
     if (!["DATE", "DATETIME", "DATETIME2"].includes(type)) return CONVERT(v, to);
@@ -4745,11 +4785,8 @@ export const register = (alasql) => {
   fn.json_extract = (value, path) => {
     const p = str("json_extract", 2, path), { arrow } = alasql.utils;
     let cur = typeof value === "string" ? JSON.parse(value) : value;
-    for (const key of p.replace(/^\$\.?/, "").split(".").filter(Boolean)) {
-      if (cur === null || cur === undefined) return null;
-      const idx = key.match(/^(.*)\[(\d+)\]$/);
-      cur = idx ? arrow(arrow(cur, idx[1] || 0), Number(idx[2])) : arrow(cur, key);
-    }
+    for (const key of p.replace(/^\$/, "").replace(/\[(\d+)\](?=[.[]|$)/g, ".$1").split(".").filter(Boolean))
+      cur = arrow(cur, key);
     return cur ?? null;
   };
   fn.to_json = (v) => JSON.stringify(v ?? null);

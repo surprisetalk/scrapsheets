@@ -681,7 +681,8 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 - Dates: everything is UTC. `date()` is the one reader: a text that names no zone is UTC, and one with an offset or a
   zone's name keeps its instant. `register()` replaces AlaSQL's own date functions that read the host's zone (`year()`
   to `second()`, `dayofweek()`, `date()`, `now()`, `curdate()` and their synonyms, `dateadd()`, `datediff()`, a cast to
-  a date), which answer a blank for a blank and refuse a text that is not a date.
+  a date), which answer a blank for a blank and refuse a text that is not a date. `dateadd()` and `datediff()` refuse a
+  unit they do not know. A date these answer is ISO as text.
 - Business days: `weekday()` is the one definition, Monday to Friday in UTC, holidays included; `business_days()` counts
   through it. `nthWeekday(year, month, n)` answers the day of the nth weekday, from the end when n is negative, or null
   when the month holds fewer. `nextDue()` in `main.ts` is its only caller.
@@ -704,7 +705,8 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   in `PARTS`, with no quote, backslash or line break in a name. AlaSQL's file, URL and table readers are deleted, its
   statement cache is off, its variables are cleared before each parse but for `params`, `->` and `json_extract()` read
   own fields only, and a method call, an `into`, a `with` and a second statement are refused. A new kind of expression
-  needs a name in `PARTS` and a hostile case in "a query is one select of data".
+  needs a name in `PARTS` and a hostile case in "a query is one select of data". `checkParts()` also puts an aggregate's
+  call in brackets, after it queues the call to be read: AlaSQL would otherwise test the call's argument for a blank.
 - Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; the
   arms of the statement's own `union all` add, and any other set operator multiplies; `range()` is refused; a `series()`
   counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its synonyms, one

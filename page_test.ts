@@ -1067,10 +1067,11 @@ Deno.test("a sheet opens arranged the way it was left", async () => {
       { name: "price", type: "num", key: "0" },
       { name: "size", type: "enum:s,m", key: "1" },
       { name: "ok", type: "bool", key: "2" },
+      { name: "tags", type: "multi:a,b", key: "3" },
     ];
     app.ports.docSelected.send({
       id: "table:opened",
-      data: { doc: { type: "table", data: [cols, { "0": null, "1": "s", "2": true }] } },
+      data: { doc: { type: "table", data: [cols, { "0": null, "1": "s", "2": true, "3": ["a"] }] } },
     });
     await settle();
     patches.length = 0;
@@ -1095,6 +1096,12 @@ Deno.test("a sheet opens arranged the way it was left", async () => {
   const [retype] = await opened(1, 1);
   await type_(retype, "enum:s,m,l");
   assertEquals(await left(), [[[0, "1", "type"], "enum:s,m,l"]]);
+  for (const typed of ["multi:a,b,c", "text", "multi:a,b"]) {
+    const [box] = await opened(1, 3);
+    await type_(box, typed);
+    assertEquals(await left(), [[[0, "3", "type"], typed]], "a type is not read as picks from the options it replaces");
+    assert(!text().includes("Expected picks"), text());
+  }
   assertEquals((await opened(3, 1)).map((el) => el.tagName), ["SELECT"], "an option is still picked from the list");
   assertEquals((await opened(3, 2)).length, 0, "a boolean cell is its checkbox");
   assertEquals((await opened(3, 0)).map((el) => el.value), [""], "a null cell opens empty");

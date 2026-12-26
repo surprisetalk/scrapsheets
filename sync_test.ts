@@ -275,6 +275,22 @@ Deno.test({
       await copyWith((text) => Promise.resolve(void copied.push(text)));
       assertEquals(copied, ["Norway"], "text selected on the page is left to the browser's own copy");
       dom.document.getSelection().removeAllRanges();
+      // jsdom has no select-all of its own, so what is read here is whether the page leaves the key to the browser.
+      const { KeyboardEvent } = globalThis as unknown as { KeyboardEvent: new (type: string, init: unknown) => never };
+      const leaves = (at: string, init: Record<string, unknown>) =>
+        page.all(at)[0].dispatchEvent(
+          new KeyboardEvent("keydown", { key: "a", bubbles: true, cancelable: true, ...init }),
+        );
+      assertEquals(
+        [leaves("body", { ctrlKey: true }), leaves("body", { metaKey: true }), leaves("body", {})],
+        [false, false, true],
+        "select-all is the grid's",
+      );
+      assert(leaves("input[placeholder=search]", { ctrlKey: true }), "and an input keeps its own");
+      await page.settle();
+      copied.length = 0;
+      await copyWith((text) => Promise.resolve(void copied.push(text)));
+      assert(copied[0].includes("\tNorway\tNO\t"), `select-all then copy copies every column shown, got ${copied[0]}`);
       await copyWith(() => Promise.reject(new Error("Document is not focused.")));
       await until(page.settle, "the refused copy", () => page.text().includes("Nothing was copied"));
       assert(page.text().includes("Document is not focused."), "with the browser's own reason");

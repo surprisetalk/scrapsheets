@@ -2780,16 +2780,16 @@ Deno.test(async function allTests(t) {
 
     // A query sheet reads and exports through the same path, running its query first.
     const q = automerge.create<{ data: Sheet["data"] }>({
-      data: [{ lang: "sql", code: `select name from @${sheet_id} order by name`, args: [] }],
+      data: [{ lang: "sql", code: `select name, date('2026-01-01') as at from @${sheet_id} order by name`, args: [] }],
     });
     await put(jwt, `/library/query:${q.documentId}`, {});
     const [qCols, ...qRows] = await get<Table>(jwt, `/sheet/query:${q.documentId}`);
-    assertEquals(Object.values(qCols).map((col) => col.name).join(), "name");
+    assertEquals(Object.values(qCols).map((col) => col.name).join(), "name,at");
     assertEquals(qRows.map((r) => String(r.name)), ["Alice", "Bob"]);
     const qCsv = await app.request(`/export/query:${q.documentId}.csv`, {
       headers: new Headers({ Authorization: `Bearer ${jwt}` }),
     });
-    assert(qCsv.ok, `query export failed: ${qCsv.status}`);
+    assertEquals(await qCsv.text(), "name,at\nAlice,2026-01-01T00:00:00.000Z\nBob,2026-01-01T00:00:00.000Z");
 
     // Deleting every column leaves the values in the document with nothing left
     // to name them. Every read is name-keyed, so each of those rows projects to
@@ -2823,7 +2823,6 @@ Deno.test(async function allTests(t) {
       400 <= bareCsv.status && bareCsv.status < 500,
       `an empty sheet should be a 4xx, got ${bareCsv.status}: ${await bareCsv.text()}`,
     );
-    assertEquals((await qCsv.text()).split("\n"), ["name", "Alice", "Bob"]);
 
     // Every export format rides the same sheet() path, so each inherits access,
     // pagination and the query recursion rather than repeating them.
@@ -3746,6 +3745,14 @@ Deno.test(async function allTests(t) {
           "a case",
         ],
         [`select case a.eur when b.gbp then 1 else 0 end as v from @${eur} a, @${gbp} b`, "a case"],
+        // A bracketed condition has no currency of its own, and its own two sides still do.
+        [`select a.eur from @${eur} a, @${gbp} b where (a.eur > b.gbp) = true`, "the where clause"],
+        [`select a.eur from @${eur} a, @${gbp} b where ((a.eur between 1 and b.gbp)) = true`, "the where clause"],
+        [`select a.eur from @${eur} a, @${gbp} b where (0 < 1 + a.eur + b.gbp) = true`, "the where clause"],
+        [
+          `select a.eur from @${eur} a, @${gbp} b where 1 < (a.eur + case when 1 = 1 and 2 = 2 then 1 else 0 end + b.gbp)`,
+          "the where clause",
+        ],
       ]
     ) {
       const refused = await ask(jwt, code);
@@ -3764,6 +3771,8 @@ Deno.test(async function allTests(t) {
         `select a.eur from @${eur} a, @${gbp} b where a.eur between 1 and 5 and b.gbp in (1, 2)`,
         `select a.eur from @${eur} a join @${eur} b on a.eur = b.eur`,
         `select a.eur from @${eur} a, @${gbp} b where a.eur > (b.gbp * 2 - 1) and 'x' in ('b.gbp - a.eur', 'y')`,
+        `select a.eur from @${eur} a, @${gbp} b where (a.eur - 1 > 0 and 0 < 1 + b.gbp) = true`,
+        `select a.eur from @${eur} a, @${gbp} b where ((a.eur - 1 > 0)) = (b.gbp - 1 > 0)`,
       ]
     ) {
       const ok = await ask(jwt, code);

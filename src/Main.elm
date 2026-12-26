@@ -6779,7 +6779,7 @@ updateDocMsg edit ({ sheet } as model) =
                                         ++ ", or enum: or multi: followed by the options, e.g. enum:small,large, or money: and a three-letter code, e.g. money:EUR."
 
                             else
-                                Array.get x table.cols |> Maybe.andThen (\col -> cellRefusal col write)
+                                Array.get x table.cols |> Maybe.andThen (\col -> iif (y < 0) Nothing (cellRefusal col write))
 
                         _ ->
                             Nothing

@@ -405,6 +405,13 @@
           }
         });
 
+        // Ctrl/Cmd+A selects cells, in Elm. The browser's own select-all would select page text, which the copy listener
+        // below would then leave to the browser.
+        document.addEventListener('keydown', (e) => {
+          if (e.key !== 'a' || !(e.ctrlKey || e.metaKey)) return;
+          if (!['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) && !topModal()) e.preventDefault();
+        });
+
         // Listen for copy events
         document.addEventListener('copy', (e) => {
           // Don't intercept copy when selecting text in an input
@@ -1233,7 +1240,7 @@
                 shownCode = code;
                 app.ports.docChanged.send({
                   id: type + ":" + data.handle.documentId,
-                  data,
+                  data: { ...data, doc: Views.shown(id, data.doc) },
                 });
                 // A change after an arrangement moves the heads on, and the
                 // server's answer carries the heads it has -- so what is waited

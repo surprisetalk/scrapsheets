@@ -280,6 +280,18 @@ Deno.test({
       { "table:shared1": { "1": { sort: "asc", rank: 1 } } },
       "and the arrangement that was refused is kept in this browser instead",
     );
+
+    // The owner deletes the column and puts it back, arranged their own way.
+    const change = async (cols: unknown[]) => {
+      page.handles.shared1.change((d) => (d.data as unknown[]).splice(0, 1, cols));
+      await page.settle();
+    };
+    const sorts = () => page.all("span.sort").map((s) => s.textContent?.trim());
+    const [a] = doc.data[0] as unknown[];
+    await change([a]);
+    assertEquals(sorts(), ["a"], "the column is gone");
+    await change([a, { name: "b", type: "text", key: "1", sort: "desc", rank: 1 }]);
+    assertEquals(sorts(), ["a", "b ▲"], "a column that comes back takes the arrangement held here, not the owner's");
     page.close();
   },
 });
