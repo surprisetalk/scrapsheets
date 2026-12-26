@@ -478,7 +478,8 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 
 - `sendAlertEmail` and `sendDigestEmail` give Resend 10 s. A timeout is a delivery line, as a refusal is, never a throw.
 - `when` is `rows` (default), `added` or `removed`. `ALERT_WHEN` ↔ `whenSpec`. `status` is the verdict, `delivery` what
-  was done. A change condition's first run is a silent baseline. Past `ALERT_ROWS` is an `error` row.
+  was done. A change condition's first run is a silent baseline. It is an `error` row past what a run keeps:
+  `ALERT_ROWS` rows, or as many as fit in `BODY_CAP`.
 - A `to` matching `^https?://` goes through `sendAlertUrl` and `safeFetch`: Slack `{text}`, Discord `{content}`, Teams
   MessageCard (`webhook.office.com`, `*.webhook.office.com`), anything else `{sheet, name, rows}`. A digest over a url
   is refused. The run row keeps the url's host, never its path. `KEY_SHAPES`' Teams regex matches every host
@@ -710,11 +711,12 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   expression needs a name in `PARTS` and a hostile case in "a query is one select of data". `checkParts()` also sends
   `min`, `max`, `sum`, `total`, `avg` and `count` to `alasql.aggr`, in place of AlaSQL's inline ones, except in a pivot.
 - Blanks: an aggregate skips a null, a missing value, an empty text and a NaN, and keeps a 0. One loop in `register()`
-  wraps every `alasql.aggr` entry in that rule. A group with no value answers null, and 0 for `count` and `total`.
-  `array()`, `first()` and `last()` keep blanks. AlaSQL's scalars and casts answer a blank for a blank, where its own
-  answered 0. One of our functions refuses a blank by name, but inside an aggregate that row is skipped. Undefined is no
-  blank to them: it is a misspelt column, a left join with no match or a missing `->` field, and stays refused.
-  `toRecords()` gives null for an absent cell of a column the sheet has.
+  wraps every `alasql.aggr` entry in that rule. A group with no value answers null, 0 for `count` and `total`, and an
+  empty list for `array_agg`. `sum` over no rows at all answers 0. `array()`, `first()` and `last()` keep blanks.
+  AlaSQL's scalars and casts answer a blank for a blank, where its own answered 0. One of our functions refuses a blank
+  by name, but inside an aggregate that row is skipped. Undefined is no blank to them: it is a misspelt column, a left
+  join with no match or a missing `->` field, and stays refused. `toRecords()` gives null for an absent cell of a column
+  the sheet has.
 - Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; the
   arms of the statement's own `union all` add, and any other set operator multiplies; `range()` is refused; a `series()`
   counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its synonyms, one

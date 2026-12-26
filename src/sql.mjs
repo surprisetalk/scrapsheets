@@ -1007,11 +1007,11 @@ export const MINOR_UNITS = Object.fromEntries([
 /** A column type whose cells are numbers: NUMERIC_TYPES, plus the money family. */
 export const numericType = (type) => NUMERIC_TYPES.includes(type) || MONEY_SHAPE.test(type);
 
-// The column types AlaSQL's own min()/max() drop: every one whose cells reach
+// The column types min() and max() drop: every one whose cells reach
 // the engine as a string. Read off the JSON shape rather than listed beside
 // COLUMN_TYPES -- a second list is exactly how "pct" happened.
 //
-// `date` and `timestamp` are in. AlaSQL compares a Date, and a cell is never
+// `date` and `timestamp` are in. min() compares a Date, and a cell is never
 // one: nothing coerces a date column, so it arrives as the ISO string the
 // document holds, and `min(due)` -- the commonest min() a spreadsheet has --
 // dropped its column like any other text. ISO 8601 sorts lexicographically, so
@@ -3423,6 +3423,9 @@ const checkParts = (ast, kinds) => {
       );
     }
     if (node.into) refuse("an into", "a query answers rows; read them from another sheet with @query:id");
+    // It reads the other aggregates before they are finished.
+    if (kind === "AggrValue" && node.aggregatorid === "AGGR")
+      refuse("aggr()", "write the arithmetic itself, e.g. sum(a) / count(a)");
     if (kind === "FuncValue" && node.newid) refuse("a new", "call the function without it");
     if (kind === "Op" && (node.op === "!" || (node.op === "->" && kinds.get(node.right?.constructor) === "FuncValue")))
       refuse("a method call", "read a field with ->name, and change a value with a function, e.g. upper(name)");

@@ -1544,6 +1544,19 @@ Deno.test(async function allTests(t) {
         assertEquals([after.status, after.added], ["clear", null]);
         assert(String(after.diff_skipped).includes("the run before failed"), String(after.diff_skipped));
         assertEquals(to("two@example.com").length, 0, "the run after an error must not call every row new");
+
+        // Three rows, and more text than one log row may hold.
+        alert2.change((d: { data: [{ code: string; when: string }] }) => {
+          d.data[0].code = `select n, replace('${"a".repeat(400)}', 'a', '${
+            "b".repeat(1000)
+          }') as pad from @table:${big.documentId}`;
+          d.data[0].when = "rows";
+        });
+        clock += 120_000;
+        await pollAlert(`alert:${alert2.documentId}`, send, clock);
+        const wide = (await history2())[0];
+        assertEquals([wide.status, wide.rows, wide.truncated], ["firing", 3, true], String(wide.error));
+        assertEquals((wide.matched as unknown[]).length, 2);
       }
 
       // A destination that is a url is posted to rather than mailed. Slack,

@@ -6589,14 +6589,19 @@ export const pollAlertSheet = async (
     const unchanged = before?.fingerprint === fingerprint && !stuck;
     // The diff is over the rows the last run kept, so it is only honest when
     // neither run had more rows than it keeps. Say so rather than guess.
-    const truncated = rows.length > ALERT_ROWS;
+    // A log row holds no more than any other body, and 4 KB of it is for the rest of the record.
+    let room = BODY_CAP - 4096;
+    const matched = rows.slice(0, ALERT_ROWS).filter((row) =>
+      (room -= new TextEncoder().encode(JSON.stringify(row)).length + 1) >= 0
+    );
+    const truncated = matched.length < rows.length;
     if (truncated && when !== "rows") {
       throw new Error(
         explain(
-          `This run matched more than the ${ALERT_ROWS} rows an alert keeps, so it cannot tell which are ${when}.`,
+          `This run matched more than the ${ALERT_ROWS} rows or 1 MB an alert keeps, so it cannot tell which are ${when}.`,
           {
             Received: `${rows.length} rows`,
-            Expected: `at most ${ALERT_ROWS} rows on this run and the run before`,
+            Expected: `at most ${ALERT_ROWS} rows and 1 MB on this run and the run before`,
             Source: `when = ${when} on ${sheet_id}`,
             Fix: "narrow the query, or fire on rows",
           },
@@ -6652,17 +6657,17 @@ export const pollAlertSheet = async (
       // whole input, and the catch below writes that message to this log.
       to: alertUrl(to) ? URL.parse(to)?.hostname ?? "a url this server could not read" : to,
       truncated,
-      matched: rows.slice(0, ALERT_ROWS),
+      matched,
       added: diff ? diff.added.length : null,
       removed: diff ? diff.removed : null,
       ...(diff ? {} : {
         diff_skipped: truncated
-          ? `this run matched more than ${ALERT_ROWS} rows`
+          ? `this run matched more than ${ALERT_ROWS} rows or 1 MB`
           : before === null
           ? "this is the first run, so there is nothing to compare it with"
           : before.status === "error"
           ? "the run before failed, so there is nothing to compare it with"
-          : `the run before matched more than ${ALERT_ROWS} rows`,
+          : `the run before matched more than ${ALERT_ROWS} rows or 1 MB`,
       }),
       delivery: !code
         ? "no query to run, so nothing was sent"

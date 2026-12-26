@@ -405,6 +405,7 @@ Deno.test("a query is one select of data, and no text in it reaches the engine a
         "select min(abs(x->toUpperCase())) as k from ?",
         "select x from ? group by x having max(len(x->toUpperCase())) > 0",
         "select extend(o, o) as k from ?",
+        "select sum(len(x)), aggr(sum(len(x)) + 1) as k from ?",
         "select 1 as k; select 2 as k",
         "set @a = 1",
         "create table evil (a int)",
@@ -1128,14 +1129,12 @@ Deno.test("a query reads the same dates whatever zone its host is in, in both en
 });
 
 Deno.test("the page engine still needs min_text(), and still has the UDFs", () => {
-  // The upstream bug min_text()/max_text() exist to work around: raw alasql
-  // drops a text min() rather than erroring, so checkResultColumns has to catch
-  // it. If this ever throws instead, the workaround can go.
+  // min() answers undefined for a text, which is what checkResultColumns looks for when it points at min_text().
   for (const [name, engine] of engines) {
     assertEquals(
       JSON.stringify(engine("select min(c) as m from ?", [[{ c: "b" }, { c: "a" }]]).data),
       "[{}]",
-      `${name}: alasql still drops a text min() silently`,
+      `${name}: min() of a text answers undefined`,
     );
     const row = engine(
       `select median(x) m, mode(x) mo, levenshtein('kitten','sitting') l,
