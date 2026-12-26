@@ -1,9 +1,7 @@
-// The jsdom harness page_test.ts and glue_test.ts share: the compiled Elm,
-// the window installed as globals, `boot`, `until`, and the page-side query
-// engine. It is a module and not a test file so that the two test files run
-// in parallel -- `deno test --parallel` runs files, not tests, side by side --
-// and neither registers the other's tests by importing it.
-//
+// The jsdom harness the page test files and glue_harness.ts share: the compiled
+// Elm, the window installed as globals, `boot`, `until`, and the page-side query
+// engine. It is a module and not a test file, so that no test file registers
+// another's tests by importing it.
 //
 // jsdom gives Deno a real enough DOM that the compiled Elm in dist/index.js
 // initializes, renders, and responds to clicks. That is the half of the old
@@ -15,8 +13,8 @@
 // virtual-dom makes to patch text in place, so the first re-render throws.
 //
 // Two harnesses, and the difference matters. `boot` feeds Elm through the ports
-// by hand, mirroring what src/index.html sends; `glue` runs that file's own
-// module script over the same jsdom, so the ports, the browser store and the
+// by hand, mirroring what src/index.html sends; `glue` (glue_harness.ts) runs that
+// file's own module script over the same jsdom, so the ports, the browser store and the
 // sync-refusal hook are the real ones. Reach for `boot` for anything about what
 // the page renders, and for `glue` for anything about what the glue does.
 import { assert } from "@std/assert";
@@ -176,8 +174,8 @@ export const boot = async (url: string, { tutorial = -1 } = {}) => {
   let mutations = 0;
   new dom.window.MutationObserver(() => mutations++)
     .observe(doc, { subtree: true, childList: true, attributes: true, characterData: true });
-  const settle = () =>
-    new Promise<void>((resolve) => {
+  const settle = async (ms = 0) => {
+    await new Promise<void>((resolve) => {
       let frames = 0, quiet = 0, seen = mutations;
       const tick = () => {
         quiet = mutations === seen ? quiet + 1 : 0;
@@ -187,6 +185,8 @@ export const boot = async (url: string, { tutorial = -1 } = {}) => {
       };
       dom.window.requestAnimationFrame(tick);
     });
+    if (ms) await new Promise((r) => setTimeout(r, ms));
+  };
   const click = async (el: El | undefined | null, init: Record<string, unknown> = {}) => {
     assert(el, "nothing to click");
     el.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, ...init }));
@@ -225,7 +225,7 @@ export const boot = async (url: string, { tutorial = -1 } = {}) => {
  * something *not* to happen still has to be the flat sleep -- there is no
  * earlier moment that proves it.
  */
-export const UNTIL_TRIES = 40;
+const UNTIL_TRIES = 40;
 export const until = async (settle: (ms?: number) => Promise<void>, what: string, done: () => boolean) => {
   for (let tries = 0; tries < UNTIL_TRIES; tries++) {
     if (done()) return;
@@ -233,7 +233,7 @@ export const until = async (settle: (ms?: number) => Promise<void>, what: string
   }
   throw new Error(
     `Expected ${what}, received nothing after ${UNTIL_TRIES} polls 25ms apart. ` +
-      `Source: a real timer in src/index.html. Fix: check the timer still fires, or raise UNTIL_TRIES.`,
+      `Source: a timer or frame in the page under test. Fix: check the timer still fires, or raise UNTIL_TRIES.`,
   );
 };
 

@@ -1155,8 +1155,6 @@ port sharedMany : (D.Value -> msg) -> Sub msg
 
 type alias DocDelta =
     { doc : D.Value
-    , handle : D.Value
-    , patchInfo : D.Value
     , patches : List D.Value
     }
 

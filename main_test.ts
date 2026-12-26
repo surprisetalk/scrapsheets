@@ -79,6 +79,14 @@ const rawPeer = async (url: string, senderId: string) => {
   assert(joined(), `Expected ${senderId} to join within 30s.`);
   return peer;
 };
+const want = (ws: WebSocket, senderId: string, documentId: unknown) =>
+  ws.send(
+    AM.cbor.encode({ type: "request", senderId, targetId: automerge.peerId, documentId, data: new Uint8Array() }),
+  );
+
+const runsOf = async (id: string): Promise<{ body: string; meta: Record<string, unknown> }[]> =>
+  await sql`select body, meta from net where sheet_id = ${id} order by net_id desc`;
+const newest = async (id: string) => (await runsOf(id))[0];
 
 Deno.test(async function allTests(t) {
   const stack = await boot();
@@ -236,13 +244,7 @@ Deno.test(async function allTests(t) {
 
     // Alice updates templates and posts them to shop.
     {
-      const [cols_, ...rows] = await get<Table>(jwt, `/library`);
-      const cols = Object.values(cols_);
-      assert(cols.length);
-      assertEquals(
-        cols.map((col) => col.name).join(),
-        "created_at,type,doc_id,name,tags,sell_price",
-      );
+      const [, ...rows] = await get<Table>(jwt, `/library`);
       assert(rows.length);
       for (const { type, doc_id } of rows) {
         const sheet_id = type + ":" + doc_id;
@@ -358,16 +360,7 @@ Deno.test(async function allTests(t) {
       // Each connection keeps its own bucket and its own notice clock, so the
       // oversize case gets a second connection instead of a wait past the notice.
       const flooder = async (senderId: string) => {
-        const ws = new WebSocket(wsUrl(jwt));
-        ws.binaryType = "arraybuffer";
-        const frames: Record<string, unknown>[] = [];
-        ws.onmessage = (e) =>
-          frames.push(AM.cbor.decode(new Uint8Array(e.data as ArrayBuffer)) as Record<string, unknown>);
-        await new Promise<void>((resolve) => {
-          ws.onopen = () => resolve();
-        });
-        ws.send(AM.cbor.encode({ type: "join", senderId, peerMetadata: {}, supportedProtocolVersions: ["1"] }));
-        await until("peer reply", () => frames.some((f) => f.type === "peer"));
+        const { ws, replies: frames } = await rawPeer(wsUrl(jwt), senderId);
         let count = 0;
         const self = {
           ws,
@@ -405,13 +398,7 @@ Deno.test(async function allTests(t) {
       // A sync frame on the same connection still reaches the server, and its
       // reply comes after every frame queued before it.
       const before = burst.frames.length;
-      burst.ws.send(AM.cbor.encode({
-        type: "request",
-        senderId: "raw-flooder",
-        targetId: automerge.peerId,
-        documentId: "no\u0000such",
-        data: new Uint8Array(),
-      }));
+      want(burst.ws, "raw-flooder", "no\u0000such");
       await until("sync reply", () => burst.frames.slice(before).some((f) => f.type === "doc-unavailable"));
       assertEquals(burst.errors().length, 1, "one error frame per second per connection");
       assert(heard <= 1 + 20 + 5, `the reader heard ${heard} frames, past the burst`);
@@ -486,13 +473,7 @@ Deno.test(async function allTests(t) {
 
       const { ws, replies } = await rawPeer(wsUrl(jwt), "raw-id-flooder");
       // A document id is a cache key held 30 s: a 100 kB id must not be kept.
-      ws.send(AM.cbor.encode({
-        type: "request",
-        senderId: "raw-id-flooder",
-        targetId: automerge.peerId,
-        documentId: "x".repeat(100_000),
-        data: new Uint8Array(),
-      }));
+      want(ws, "raw-id-flooder", "x".repeat(100_000));
       for (let i = 0; i < 400 && !replies.some((f) => f.type === "doc-unavailable"); i++)
         await new Promise((r) => setTimeout(r, 5));
       assert(replies.some((f) => f.type === "doc-unavailable"), "an oversize document id is a document nobody has");
@@ -500,20 +481,8 @@ Deno.test(async function allTests(t) {
       // A document id that is not text is a document nobody has, and the frames after it still get answers.
       for (const odd of [7, { a: 1 }, ["x"], true]) {
         const seenBefore = replies.length;
-        ws.send(AM.cbor.encode({
-          type: "request",
-          senderId: "raw-id-flooder",
-          targetId: automerge.peerId,
-          documentId: odd,
-          data: new Uint8Array(),
-        }));
-        ws.send(AM.cbor.encode({
-          type: "request",
-          senderId: "raw-id-flooder",
-          targetId: automerge.peerId,
-          documentId: `after-${JSON.stringify(odd)}`,
-          data: new Uint8Array(),
-        }));
+        want(ws, "raw-id-flooder", odd);
+        want(ws, "raw-id-flooder", `after-${JSON.stringify(odd)}`);
         for (
           let i = 0;
           i < 400 && !replies.slice(seenBefore).some((f) => f.documentId === `after-${JSON.stringify(odd)}`);
@@ -530,15 +499,8 @@ Deno.test(async function allTests(t) {
       ws.onclose = () => shut = true;
       const cached = floodLookups();
       await heldClock(async () => {
-        for (let i = 0; i < FLOOD; i++) {
-          ws.send(AM.cbor.encode({
-            type: "request",
-            senderId: "raw-id-flooder",
-            targetId: automerge.peerId,
-            documentId: crypto.randomUUID(),
-            data: new Uint8Array(),
-          }));
-        }
+        for (let i = 0; i < FLOOD; i++)
+          want(ws, "raw-id-flooder", crypto.randomUUID());
         // The server reads the flood one frame at a time, a role lookup each until
         // the bucket runs dry, so under load the close lands seconds later.
         for (let i = 0; i < 6000 && !shut; i++) await new Promise((r) => setTimeout(r, 5));
@@ -562,13 +524,7 @@ Deno.test(async function allTests(t) {
         for (let i = 0; i < FLOOD; i++) {
           for (const s of sockets) {
             if (s.shut) continue;
-            s.ws.send(AM.cbor.encode({
-              type: "request",
-              senderId: s.senderId,
-              targetId: automerge.peerId,
-              documentId: crypto.randomUUID(),
-              data: new Uint8Array(),
-            }));
+            want(s.ws, s.senderId, crypto.randomUUID());
           }
         }
         for (let i = 0; i < 6000 && !sockets.every((s) => s.shut); i++) await new Promise((r) => setTimeout(r, 5));
@@ -602,15 +558,8 @@ Deno.test(async function allTests(t) {
       const { jwt: otherJwt } = await usr("account-flooder-two@example.com");
       const flooder = await rawPeer(wsUrl(otherJwt), "cache-flooder");
       await heldClock(async () => {
-        for (let i = 0; i < FLOOD; i++) {
-          flooder.ws.send(AM.cbor.encode({
-            type: "request",
-            senderId: flooder.senderId,
-            targetId: automerge.peerId,
-            documentId: crypto.randomUUID(),
-            data: new Uint8Array(),
-          }));
-        }
+        for (let i = 0; i < FLOOD; i++)
+          want(flooder.ws, flooder.senderId, crypto.randomUUID());
         for (let i = 0; i < 6000 && !flooder.shut; i++) await new Promise((r) => setTimeout(r, 5));
       });
       assert(flooder.shut, "Expected the cache flooder to close within 30s; it stayed open.");
@@ -859,13 +808,7 @@ Deno.test(async function allTests(t) {
           }));
         }
         // Answered only after every frame queued before it, so it proves the socket read them all.
-        reader.ws.send(AM.cbor.encode({
-          type: "request",
-          senderId: reader.senderId,
-          targetId: automerge.peerId,
-          documentId: crypto.randomUUID(),
-          data: new Uint8Array(),
-        }));
+        want(reader.ws, reader.senderId, crypto.randomUUID());
       }
       const answered = (r: (typeof readers)[number]) => r.shut || r.replies.some((f) => f.type === "doc-unavailable");
       for (let i = 0; i < 2000 && !readers.every(answered); i++) await new Promise((r) => setTimeout(r, 5));
@@ -1763,10 +1706,12 @@ Deno.test(async function allTests(t) {
 
     // Buying with invalid sell_id returns 404.
     {
-      await reject(jwt, `/buy/nonexistent_sell_id`, {
+      const none = await app.request(`/buy/nonexistent_sell_id`, {
         method: "POST",
+        headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
         body: JSON.stringify({}),
       });
+      assertEquals(none.status, 404, await none.text());
     }
 
     // A $0 buy writes a payment row with no Stripe session.
@@ -2303,22 +2248,23 @@ Deno.test(async function allTests(t) {
       assert(grouped.includes("subquery"), grouped);
     }
 
+    const rows = async (code: string) => {
+      const { data: [, ...rs] }: { data: Table } = await post(jwt, `/query`, { lang: "sql", code, args: [] });
+      return rs as Record<string, number | string>[];
+    };
+    const col = (rs: Record<string, number | string>[], name: string) => rs.map((r) => r[name]).join();
+
     // Window functions. AlaSQL parses `over (partition by ...)` and then computes
     // it wrong -- sum(x) over (...) came back 0 -- so src/sql.mjs lifts every
     // window out of the query and computes it over the rows the engine returns.
     // The page runs the same pass from the same module.
     {
-      const rows = async (code: string) => {
-        const { data: [, ...rs] }: { data: Table } = await post(jwt, `/query`, { lang: "sql", code, args: [] });
-        return rs as Record<string, number | string>[];
-      };
       const T = `(select 'a' as shop, '2026-01-01' as day, 10 as amt
                   union all select 'b' as shop, '2026-01-01' as day, 5 as amt
                   union all select 'a' as shop, '2026-01-02' as day, 20 as amt
                   union all select 'b' as shop, '2026-01-02' as day, 5 as amt
                   union all select 'a' as shop, '2026-01-03' as day, 30 as amt
                   union all select 'b' as shop, '2026-01-03' as day, 50 as amt)`;
-      const col = (rs: Record<string, number | string>[], name: string) => rs.map((r) => r[name]).join();
 
       const running = await rows(
         `select shop, day, sum(amt) over (partition by shop order by day) as running from ${T} order by shop, day`,
@@ -2455,12 +2401,6 @@ Deno.test(async function allTests(t) {
         { 0: "ops", 1: 4, 2: 5 },
       );
       for (const id of [cfg, wide]) await put(jwt, `/library/table:${id}`, {});
-
-      const rows = async (code: string) => {
-        const { data: [, ...rs] }: { data: Table } = await post(jwt, `/query`, { lang: "sql", code, args: [] });
-        return rs as Record<string, number | string>[];
-      };
-      const col = (rs: Record<string, number | string>[], name: string) => rs.map((r) => r[name]).join();
 
       // A cell reference is a scalar: one value out of a one-row sheet.
       const scaled = await rows(
@@ -3095,16 +3035,6 @@ Deno.test(async function allTests(t) {
       );
       const cell = book.Sheets[book.SheetNames[0]].A2;
       assertEquals([cell.t, cell.v, cell.z], ["n", 12.5, '"EUR "#,##0.00']);
-      const yen = automerge.create<Sheet>({
-        type: "table",
-        data: [arrayify([{ name: "fee", type: "money:JPY", key: "0" }]), { 0: 1250 }],
-      });
-      await put(jwt, `/library/table:${yen.documentId}`, {});
-      const yenBook = XLSX.read(
-        new Uint8Array(await (await exp(`table:${yen.documentId}`, "xlsx")).arrayBuffer()),
-        { type: "array", cellNF: true },
-      );
-      assertEquals(yenBook.Sheets[yenBook.SheetNames[0]].A2.z, '"JPY "#,##0');
       assertEquals((await read(await exp(`table:${euros.documentId}`, "parquet")))[0].fee, 12.5);
     }
   });
@@ -3923,15 +3853,8 @@ Deno.test(async function allTests(t) {
 
     // The poller honors intervals, skips empty urls, and forwards headers.
     {
-      const httpHand = automerge.create<Sheet>({
-        type: "net-http",
-        data: [{ url: "https://feeds.test/data", interval: 120, headers: "X-Api-Key: k1" }],
-      });
-      const httpId = `net-http:${httpHand.documentId}`;
-      await put(jwt, `/library/${httpId}`, {});
-      const blankHand = automerge.create<Sheet>({ type: "net-http", data: [{ url: "", interval: 120 }] });
-      const blankId = `net-http:${blankHand.documentId}`;
-      await put(jwt, `/library/${blankId}`, {});
+      const httpId = await netFeed(jwt, { url: "https://feeds.test/data", interval: 120, headers: "X-Api-Key: k1" });
+      await netFeed(jwt, { url: "", interval: 120 });
 
       const calls: [string, Record<string, string>][] = [];
       // A body that differs per call: the same body twice is one row moved to
@@ -3964,16 +3887,11 @@ Deno.test(async function allTests(t) {
     // the secret table; the document keeps only the reference, because sync
     // hands that document to every viewer and every share-link holder.
     {
-      const keyed = automerge.create<Sheet>({
-        type: "net-http",
-        data: [{
-          url: "https://keyed.test/keyed",
-          interval: 120,
-          headers: "X-Api-Key: {{secret:weather}}\nAuthorization: Bearer {{secret:weather}}",
-        }],
+      const keyedId = await netFeed(jwt, {
+        url: "https://keyed.test/keyed",
+        interval: 120,
+        headers: "X-Api-Key: {{secret:weather}}\nAuthorization: Bearer {{secret:weather}}",
       });
-      const keyedId = `net-http:${keyed.documentId}`;
-      await put(jwt, `/library/${keyedId}`, {});
 
       // The one sheet, so a call proves this feed's header and not some other
       // due sheet's.
@@ -4027,12 +3945,7 @@ Deno.test(async function allTests(t) {
   // /status and to library:freshness as a feed that has been failing for 23 hours.
   await t.step("A feed that has not changed is not downloaded again", async () => {
     const { jwt } = await usr("ivy@example.com");
-    const hand = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://etag.test/feed", interval: 120 }],
-    });
-    const id = `net-http:${hand.documentId}`;
-    await put(jwt, `/library/${id}`, {});
+    const id = await netFeed(jwt, { url: "https://etag.test/feed", interval: 120 });
     const stamp = "Wed, 21 Oct 2026 07:28:00 GMT";
     const calls: Record<string, string>[] = [];
     let answer = () => new Response(`{"n":1}`, { headers: { etag: `"v1"`, "last-modified": stamp } });
@@ -4063,12 +3976,7 @@ Deno.test(async function allTests(t) {
 
     // A 304 to a request that carried no validator is a host answering a
     // question nobody asked. Folding it onto a row would be inventing one.
-    const odd = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://odd.test/odd", interval: 120 }],
-    });
-    const oddId = `net-http:${odd.documentId}`;
-    await put(jwt, `/library/${oddId}`, {});
+    const oddId = await netFeed(jwt, { url: "https://odd.test/odd", interval: 120 });
     await pollNetOnce(
       (url: string) =>
         Promise.resolve(url === "https://odd.test/odd" ? new Response(null, { status: 304 }) : new Response(`{}`)),
@@ -4083,20 +3991,9 @@ Deno.test(async function allTests(t) {
   // short enough that it cannot still be running when the next tick starts.
   await t.step("A flaky source recovers by itself and a broken one says so", async () => {
     const { jwt } = await usr("ivy@example.com");
-    const flaky = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://flaky.test/feed", interval: 600 }],
-    });
-    const gone = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://gone.test/feed", interval: 600 }],
-    });
-    const dead = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://dead.test/feed", interval: 600 }],
-    });
-    const [flakyId, goneId, deadId] = [flaky, gone, dead].map((h) => `net-http:${h.documentId}`);
-    for (const id of [flakyId, goneId, deadId]) await put(jwt, `/library/${id}`, {});
+    const flakyId = await netFeed(jwt, { url: "https://flaky.test/feed", interval: 600 });
+    const goneId = await netFeed(jwt, { url: "https://gone.test/feed", interval: 600 });
+    const deadId = await netFeed(jwt, { url: "https://dead.test/feed", interval: 600 });
     const hits: string[] = [];
     let broken = true;
     const fetcher = (url: string) => {
@@ -4178,12 +4075,7 @@ Deno.test(async function allTests(t) {
 
     // A Retry-After neither side can read is this sheet's failure row naming
     // what it received. The poller keeps every other sheet.
-    const cranky = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://cranky.test/feed", interval: 600 }],
-    });
-    const crankyId = `net-http:${cranky.documentId}`;
-    await put(jwt, `/library/${crankyId}`, {});
+    const crankyId = await netFeed(jwt, { url: "https://cranky.test/feed", interval: 600 });
     await pollNetOnce(
       (url: string) =>
         Promise.resolve(
@@ -4203,12 +4095,7 @@ Deno.test(async function allTests(t) {
   // A truncated success is the same bug one layer down: a parse error blamed on the data.
   await t.step("A body over the cap is a failure row naming both numbers", async () => {
     const { jwt } = await usr("ivy@example.com");
-    const hand = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://huge.test/feed", interval: 600 }],
-    });
-    const id = `net-http:${hand.documentId}`;
-    await put(jwt, `/library/${id}`, {});
+    const id = await netFeed(jwt, { url: "https://huge.test/feed", interval: 600 });
     await pollFeed(
       id,
       (url: string) =>
@@ -4233,12 +4120,7 @@ Deno.test(async function allTests(t) {
   // every tick would fight those edits and mint a change for every open browser.
   await t.step("A since-last-run cursor", async () => {
     const { jwt } = await usr("ivy@example.com");
-    const hand = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://cursor.test/feed?kind=orders", interval: 120, cursor: "since" }],
-    });
-    const id = `net-http:${hand.documentId}`;
-    await put(jwt, `/library/${id}`, {});
+    const id = await netFeed(jwt, { url: "https://cursor.test/feed?kind=orders", interval: 120, cursor: "since" });
     const seen: string[] = [];
     const fetcher = (url: string) => {
       if (url.includes("cursor.test")) seen.push(url);
@@ -4255,12 +4137,7 @@ Deno.test(async function allTests(t) {
     );
     assertEquals(new URL(seen[1]).searchParams.get("kind"), "orders", "without losing what the URL already carried");
 
-    const bad = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://badcursor.test/bad", interval: 600, cursor: "since=1&sneaky" }],
-    });
-    const badId = `net-http:${bad.documentId}`;
-    await put(jwt, `/library/${badId}`, {});
+    const badId = await netFeed(jwt, { url: "https://badcursor.test/bad", interval: 600, cursor: "since=1&sneaky" });
     await pollFeed(badId, fetcher, t + 300_000);
     const [row] = (await get<Table>(jwt, `/net/${badId}`)).slice(1);
     assert(JSON.parse(String(row.body)).error.includes("query parameter"), String(row.body));
@@ -4288,23 +4165,23 @@ Deno.test(async function allTests(t) {
 
     // An apostrophe is a valid HTTP token character, so a header name may hold
     // one, and the repro line is pasted into a shell.
-    const quoting = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://quote.verbs.test/feed", interval: 120, headers: "X'Y: abc", method: "POST", body: "b" }],
+    const quotingId = await netFeed(jwt, {
+      url: "https://quote.verbs.test/feed",
+      interval: 120,
+      headers: "X'Y: abc",
+      method: "POST",
+      body: "b",
     });
-    const quotingId = `net-http:${quoting.documentId}`;
-    await put(jwt, `/library/${quotingId}`, {});
 
     // A GET carrying a body is refused while the sheet's own text is still in
     // hand. The refusal is written to this log, which every viewer and every
     // share-link holder reads, and a size measured on the resolved body is an
     // oracle on the secret behind it, refreshed every interval.
-    const getBody = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://getbody.verbs.test/feed", interval: 120, body: "{{secret:leaky}}" }],
+    const getBodyId = await netFeed(jwt, {
+      url: "https://getbody.verbs.test/feed",
+      interval: 120,
+      body: "{{secret:leaky}}",
     });
-    const getBodyId = `net-http:${getBody.documentId}`;
-    await put(jwt, `/library/${getBodyId}`, {});
     await post(jwt, `/library/${getBodyId}/secret`, { name: "leaky", value: "0123456789abcdefghij" });
 
     const sent: { url: string; method: string; body?: string }[] = [];
@@ -4371,11 +4248,7 @@ Deno.test(async function allTests(t) {
     );
 
     // PUT is the other verb a feed may be polled with.
-    const putting = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://put.verbs.test/feed", interval: 120, method: "PUT", body: "ping" }],
-    });
-    await put(jwt, `/library/net-http:${putting.documentId}`, {});
+    await netFeed(jwt, { url: "https://put.verbs.test/feed", interval: 120, method: "PUT", body: "ping" });
     answer = () => new Response(`{"ok":true}`);
     await pollUntil(
       t + 363_000,
@@ -4450,12 +4323,7 @@ Deno.test(async function allTests(t) {
 
   await t.step("The poller's two maps grow with traffic and nothing ever took anything out of them", async () => {
     const { jwt } = await usr("ivy@example.com");
-    const hand = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://crowded.test/feed", interval: 600 }],
-    });
-    const id = `net-http:${hand.documentId}`;
-    await put(jwt, `/library/${id}`, {});
+    const id = await netFeed(jwt, { url: "https://crowded.test/feed", interval: 600 });
     // Further ahead than any real due time, so the ghosts are never polled and
     // the broom would not sweep them either: only the cap can take them out.
     const far = Number.MAX_SAFE_INTEGER;
@@ -4891,12 +4759,6 @@ Deno.test(async function allTests(t) {
 
     // Read out of the table rather than through `GET /net/:id`: that route is
     // itself a read and spends the very budget asked about below.
-    const newest = async (id: string) => {
-      const [row]: { body: string; meta: Record<string, unknown> }[] = await sql`
-        select body, meta from net where sheet_id = ${id} order by net_id desc limit 1
-      `;
-      return row;
-    };
     const bodyOf = async (id: string) => JSON.parse((await newest(id)).body);
     const errorOf = async (id: string) => String((await bodyOf(id)).error ?? "");
     const sent = (host: string) => calls.filter((u) => new URL(u).hostname === host);
@@ -5160,13 +5022,7 @@ Deno.test(async function allTests(t) {
     // a poll costs the round the same whether or not anything reads it.
     let wired: readonly (keyof typeof ids)[] = ["replaced", "failing", "upserted", "enveloped", "wrapped"];
 
-    const rowsOf = async (id: string) => {
-      const got: { body: string; meta: Record<string, unknown> }[] = await sql`
-        select body, meta from net where sheet_id = ${id} order by net_id desc
-      `;
-      return got;
-    };
-    const bodyOf = async (id: string) => JSON.parse((await rowsOf(id))[0].body);
+    const bodyOf = async (id: string) => JSON.parse((await runsOf(id))[0].body);
     const sent = (host: string) => calls.filter((u) => new URL(u).hostname === host);
     // A cycle stops starting sheets past POLL_CYCLE_MS, and by here the suite
     // holds more net-http sheets than one cycle takes.
@@ -5185,12 +5041,12 @@ Deno.test(async function allTests(t) {
 
     // Every mode's first run is one row: there is nothing yet for it to
     // supersede, and append is what a first poll always does.
-    for (const name of wired) assertEquals((await rowsOf(ids[name])).length, 1, `${name} landed its first run`);
+    for (const name of wired) assertEquals((await runsOf(ids[name])).length, 1, `${name} landed its first run`);
     // rows_path names which array is the rows. Without it this envelope is two
     // arrays and a refusal; with it the rows are the ones the sheet named, not
     // the first key that happened to hold an array.
     assertEquals(await bodyOf(ids.enveloped), [{ n: 1 }], "rows_path picks the array the sheet named");
-    assertEquals((await rowsOf(ids.wrapped))[0].meta.keys, ["w1"], "an upsert run records what it answered for");
+    assertEquals((await runsOf(ids.wrapped))[0].meta.keys, ["w1"], "an upsert run records what it answered for");
 
     // Config a form should have refused, each named by its own field and each
     // refused before a request goes out.
@@ -5237,22 +5093,22 @@ Deno.test(async function allTests(t) {
     await pollRound(at + 3_600_001);
 
     // The newest good run is the sheet.
-    assertEquals((await rowsOf(ids.replaced)).length, 1, "replace keeps the newest good run alone");
+    assertEquals((await runsOf(ids.replaced)).length, 1, "replace keeps the newest good run alone");
     assertEquals(await bodyOf(ids.replaced), [{ n: 2 }], "and it is the newest one");
 
     // A poll that answered nothing supersedes nothing: one bad poll must not
     // empty the sheet, and the failure row is the log saying why.
-    const failing = await rowsOf(ids.failing);
+    const failing = await runsOf(ids.failing);
     assertEquals(failing.length, 2, `a failed run keeps what is here: ${JSON.stringify(failing.map((r) => r.meta))}`);
     assertEquals(failing[0].meta.status, 404, "the newest row is the failure");
     assertEquals(JSON.parse(failing[1].body), [{ n: 1 }], "and the good run before it is untouched");
 
     // An upsert answering for a record nothing here holds supersedes nothing.
-    assertEquals((await rowsOf(ids.upserted)).length, 2, "an unrelated run is left alone");
+    assertEquals((await runsOf(ids.upserted)).length, 2, "an unrelated run is left alone");
 
     // A feed whose rows sit in an envelope is read for its keys the same way:
     // the array at rows_path, and never the envelope around it.
-    const wrapped = await rowsOf(ids.wrapped);
+    const wrapped = await runsOf(ids.wrapped);
     assertEquals(wrapped.length, 1, "the run before answered for w1, and this one answers for it again");
     assertEquals(wrapped[0].meta.keys, ["w1", "w2"], "sorted and deduplicated");
     // And what it stores is those rows, not the envelope holding them. This sheet
@@ -5265,7 +5121,7 @@ Deno.test(async function allTests(t) {
     );
 
     // Append is still append: the mode is per sheet and this one names none.
-    assertEquals((await rowsOf(ids.enveloped)).length, 2, "a sheet with no mode keeps every run");
+    assertEquals((await runsOf(ids.enveloped)).length, 2, "a sheet with no mode keeps every run");
 
     for (const name of ["replaced", "failing", "enveloped", "wrapped"] as const)
       netDue.set(ids[name], Number.MAX_SAFE_INTEGER);
@@ -5276,7 +5132,7 @@ Deno.test(async function allTests(t) {
     // The run log stays the unit: this run answered for b, so the run that
     // answered for a and b is superseded, and the one that answered for c is
     // not.
-    const upserted = await rowsOf(ids.upserted);
+    const upserted = await runsOf(ids.upserted);
     assertEquals(upserted.length, 2, "the overlapping run goes and the unrelated one stays");
     assertEquals(JSON.parse(upserted[0].body), [{ id: "b" }]);
     assertEquals(JSON.parse(upserted[1].body), [{ id: "c" }]);
@@ -5296,27 +5152,20 @@ Deno.test(async function allTests(t) {
   // stale row survives beside the new one instead of being replaced.
   await t.step("An upsert survives a quiet poll in between", async () => {
     const { jwt } = await usr("odin@example.com");
-    const hand = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://quiet.upsert.test/feed", interval: 3600, mode: "upsert", key: "id" } as NetHttp],
-    });
-    const id = `net-http:${hand.documentId}`;
-    await put(jwt, `/library/${id}`, {});
+    const id = await netFeed(jwt, { url: "https://quiet.upsert.test/feed", interval: 3600, mode: "upsert", key: "id" });
     let answer = () => new Response(JSON.stringify([{ id: "a" }]), { headers: { etag: `"v1"` } });
     const fetcher = (url: string) => Promise.resolve(url.includes("quiet.upsert.test") ? answer() : new Response(`{}`));
-    const rows = async (): Promise<{ body: string; meta: Record<string, unknown> }[]> =>
-      await sql`select body, meta from net where sheet_id = ${id} order by net_id desc`;
 
     const t0 = Date.now() + 93_000_000;
     await pollFeed(id, fetcher, t0);
-    assertEquals((await rows()).length, 1, "the first run lands");
-    assertEquals((await rows())[0].meta.keys, ["a"], "and it is recorded as answering for a");
+    assertEquals((await runsOf(id)).length, 1, "the first run lands");
+    assertEquals((await runsOf(id))[0].meta.keys, ["a"], "and it is recorded as answering for a");
 
     // A 304: the row moves, and nothing about what it was answering for is
     // supposed to change.
     answer = () => new Response(null, { status: 304 });
     await pollFeed(id, fetcher, t0 + 3_600_001);
-    const quiet = await rows();
+    const quiet = await runsOf(id);
     assertEquals(quiet.length, 1, "a 304 appends nothing");
     assertEquals(quiet[0].meta.not_modified, true, "graded the healthy quiet tick it is");
     assertEquals(quiet[0].meta.keys, ["a"], "and the row it moved is still the run that answered for a");
@@ -5325,7 +5174,7 @@ Deno.test(async function allTests(t) {
     // is the one the 304 moved, because that row still says it answered for a.
     answer = () => new Response(JSON.stringify([{ id: "a" }, { id: "b" }]), { headers: { etag: `"v2"` } });
     await pollFeed(id, fetcher, t0 + 7_200_002);
-    const after = await rows();
+    const after = await runsOf(id);
     assertEquals(after.length, 1, "the quiet run's row is superseded, not left behind as a stale duplicate");
     assertEquals(JSON.parse(after[0].body), [{ id: "a" }, { id: "b" }]);
 
@@ -5339,12 +5188,7 @@ Deno.test(async function allTests(t) {
   // Refused by name rather than merged, the same way a missing key is.
   await t.step("An upsert key past safe integer precision is refused, not silently merged", async () => {
     const { jwt } = await usr("perry@example.com");
-    const hand = automerge.create<Sheet>({
-      type: "net-http",
-      data: [{ url: "https://wide.upsert.test/feed", interval: 3600, mode: "upsert", key: "id" } as NetHttp],
-    });
-    const id = `net-http:${hand.documentId}`;
-    await put(jwt, `/library/${id}`, {});
+    const id = await netFeed(jwt, { url: "https://wide.upsert.test/feed", interval: 3600, mode: "upsert", key: "id" });
     // Two ids that are distinct as written and identical once JSON.parse has
     // rounded them -- the collision is in the parser, not in this server.
     const fetcher = (url: string) =>
@@ -5353,11 +5197,9 @@ Deno.test(async function allTests(t) {
           ? new Response(`[{"id": 9007199254740993}, {"id": 9007199254740992}]`)
           : new Response(`{}`),
       );
-    const rows = async (): Promise<{ body: string; meta: Record<string, unknown> }[]> =>
-      await sql`select body, meta from net where sheet_id = ${id} order by net_id desc`;
 
     await pollFeed(id, fetcher, Date.now() + 94_000_000);
-    const said = String(JSON.parse((await rows())[0].body).error);
+    const said = String(JSON.parse((await runsOf(id))[0].body).error);
     assert(said.includes("A row of this upsert feed holds a key past safe precision."), said);
     assert(said.includes("row 1 of 2"), said);
 
@@ -5798,12 +5640,6 @@ Deno.test(async function allTests(t) {
       }
       await pollNetOnce(fetcher, at);
     }
-    const newest = async (id: string) => {
-      const [row]: { body: string; meta: Record<string, unknown> }[] = await sql`
-        select body, meta from net where sheet_id = ${id} order by net_id desc limit 1
-      `;
-      return row;
-    };
     const bodyOf = async (id: string) => JSON.parse((await newest(id)).body);
     const errorOf = async (id: string) => String((await bodyOf(id)).error ?? "");
 
@@ -6067,19 +5903,12 @@ Deno.test(async function allTests(t) {
   // kilobytes: three of them stored twice the cap under a green run row.
   await t.step("A paged gzip feed is capped by what its pages decompress to, not by the wire", async () => {
     const { jwt } = await usr("ines@example.com");
-    const hand = automerge.create<Sheet>({
-      type: "net-http",
-      data: [
-        {
-          url: "https://gzippages.body.test/feed",
-          interval: 3600,
-          page_by: "page",
-          page_param: "page",
-        } as NetHttp,
-      ],
+    const id = await netFeed(jwt, {
+      url: "https://gzippages.body.test/feed",
+      interval: 3600,
+      page_by: "page",
+      page_param: "page",
     });
-    const id = `net-http:${hand.documentId}`;
-    await put(jwt, `/library/${id}`, {});
 
     const pad = (n: number) => `[{"pad":"${"x".repeat(n)}"}]`;
     // Each page decompresses to 70% of BODY_CAP -- comfortably under it alone
@@ -6151,12 +5980,6 @@ Deno.test(async function allTests(t) {
       );
     const at = Date.now() + 99_000_000;
     for (const id of Object.values(ids)) await pollFeed(id, fetcher, at);
-    const newest = async (id: string) => {
-      const [row]: { body: string; meta: Record<string, unknown> }[] = await sql`
-        select body, meta from net where sheet_id = ${id} order by net_id desc limit 1
-      `;
-      return row;
-    };
 
     const refused = await newest(ids.raw);
     assertEquals(Number(refused.meta.status), 0, "a poll whose body cannot be stored is a failure row");

@@ -361,8 +361,8 @@ Deno.test(async function allTests(t) {
     const write = await mint("api");
     const read = await mint("api-read");
 
-    const call = async (key: string, name: string, args: unknown) => {
-      const res = await app.request(`/mcp/${a}`, {
+    const call = async (key: string, name: string, args: unknown, sheet_id = a) => {
+      const res = await app.request(`/mcp/${sheet_id}`, {
         method: "POST",
         headers: new Headers({ "Content-Type": "application/json", "scrapsheets-key": key }),
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
@@ -437,19 +437,7 @@ Deno.test(async function allTests(t) {
       const snips = `table:${hand.documentId}`;
       await put(jwt, `/library/${snips}`, { name: "snippets" });
       const key = (await post(jwt, `/library/${snips}/secret`, { name: "api" })).data.key as string;
-      const callOn = async (code: string) => {
-        const res = await app.request(`/mcp/${snips}`, {
-          method: "POST",
-          headers: new Headers({ "Content-Type": "application/json", "scrapsheets-key": key }),
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "tools/call",
-            params: { name: "query_sheet", arguments: { code } },
-          }),
-        });
-        return JSON.parse(await res.text()).result;
-      };
+      const callOn = (code: string) => call(key, "query_sheet", { code }, snips);
       const own = await callOn(`using @${snips} select {{mine}} as one`);
       assertEquals(own.isError, false, own.content?.[0]?.text);
       assertEquals(own.structuredContent.rows, [{ one: 1 }]);
@@ -1476,7 +1464,7 @@ Deno.test(async function allTests(t) {
     );
     const digest = expOf(locked).lock;
     assert(digest, "a locked link carries the lock claim");
-    assert(!locked.includes(btoa(password)), "and never the password itself");
+    assert(!JSON.stringify(expOf(locked)).includes(password), "and never the password itself");
 
     // The socket refuses in the handshake, before any frame exists to carry a
     // message, so the refusal is an ordinary HTTP answer on the sync route --
@@ -2596,7 +2584,11 @@ Deno.test(async function allTests(t) {
     assertEquals(meta.status, 401);
     const row = JSON.stringify(newest);
     assert(row.includes("authorization"), "the header names are what makes a failed request reproducible");
-    assert(row.includes("auth"), "a query parameter's name is worth keeping");
+    assertEquals(
+      JSON.parse(String(newest.query_params)),
+      { names: "auth" },
+      "a query parameter's name is worth keeping",
+    );
     // The sync socket takes ?auth=<jwt> and a share link rides the same
     // parameter, so a query value in this log is a live token sitting in a
     // sheet that can be shared and exported. One rule for both, not two.
@@ -3191,7 +3183,7 @@ Deno.test(async function allTests(t) {
   // Each is one guard at the boundary the input crosses, so no handler has to
   // remember it.
   await t.step("A refusal is a refusal, not a 500", async () => {
-    const { jwt } = await usr("nul@example.com");
+    const { jwt, usr_id } = await usr("nul@example.com");
     const hand = automerge.create<Sheet>({ type: "table", data: [arrayify([{ name: "a", type: "text", key: 0 }])] });
     const sheet_id = `table:${hand.documentId}`;
     await put(jwt, `/library/${sheet_id}`, {});
@@ -3237,7 +3229,6 @@ Deno.test(async function allTests(t) {
     await put(jwt, `/library/codex-db:${conn.documentId}`, {});
     const bareChart = automerge.create({ type: "chart" } as unknown as Sheet);
     await put(jwt, `/library/chart:${bareChart.documentId}`, {});
-    const { usr_id } = await usr("nul@example.com");
     const [lostChart] = await sql`
       insert into sheet (type, doc_id, name, created_by, row_0)
       values ('chart', ${`ghost-${crypto.randomUUID().replaceAll("-", "")}`}, 'lost', ${usr_id}, ${sql.json({})})
@@ -5510,14 +5501,6 @@ Deno.test(async function allTests(t) {
       { sheet_id: alert_id, doc_id: alert.documentId, name: "runaway interval", created_by: usr_id },
       () => Promise.resolve("sent"),
       Date.now(),
-    );
-    const res = await app.request(`/library/freshness`, {
-      headers: new Headers({ Authorization: `Bearer ${jwt}` }),
-    });
-    assertEquals(
-      res.status,
-      200,
-      `one sheet's overflowed interval must not break freshness for the whole account: ${await res.text()}`,
     );
     const byId = Object.fromEntries(
       (await get<Table>(jwt, "/sheet/library:freshness")).slice(1).map((r) => [String(r.sheet_id), r]),

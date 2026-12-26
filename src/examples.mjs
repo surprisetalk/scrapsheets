@@ -4197,9 +4197,7 @@ const QUERIES = {
   // The one bundled chart that plots more than one thing: a line per cohort over
   // the months since its first order, which is the shape a retention curve is
   // read in. Its source groups by the pair it is drawn on, because a chart draws
-  // one point per label per series and two rows for one land on each other. The
-  // youngest cohort is a single point and draws no line -- the same short corner
-  // query:cohort-grid keeps.
+  // one point per label per series and two rows for one land on each other.
   "chart:cohort-curves": {
     name: "revenue per customer by cohort",
     tags: ["demo", "retail", "chart"],

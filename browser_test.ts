@@ -497,8 +497,8 @@ const elmList = (elm: string, name: string) => {
   return quoted(block, /"([^"]+)"/g);
 };
 const same = (a: Set<string>, b: Set<string>, aName: string, bName: string) => {
-  assertEquals([...a].filter((x) => !b.has(x)).sort(), [], `${aName} has a column type ${bName} does not`);
-  assertEquals([...b].filter((x) => !a.has(x)).sort(), [], `${bName} has a column type ${aName} does not`);
+  assertEquals([...a].filter((x) => !b.has(x)).sort(), [], `${aName} has an entry ${bName} does not`);
+  assertEquals([...b].filter((x) => !a.has(x)).sort(), [], `${bName} has an entry ${aName} does not`);
 };
 
 Deno.test("the page and the engine accept exactly the same column types", async () => {

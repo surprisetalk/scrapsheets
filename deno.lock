@@ -18,7 +18,6 @@
     "npm:@electric-sql/pglite@~0.5.4": "0.5.4",
     "npm:alasql@^4.17.3": "4.17.3",
     "npm:croner@10.0.1": "10.0.1",
-    "npm:elm-format@~0.8.8": "0.8.8",
     "npm:elm@0.19.2-0": "0.19.2-0",
     "npm:esbuild@~0.25.10": "0.25.10",
     "npm:fast-xml-parser@^5.12.0": "5.12.1",
@@ -107,31 +106,6 @@
     },
     "@automerge/automerge@3.4.0": {
       "integrity": "sha512-THmghtTNGGt2xsI0pM3o1i3PM8oZKcYFgOj25FOzW7l6e94SQOivNtCwy6xc0I8hVJsQSSotoBNs+yk/9hM2dg=="
-    },
-    "@avh4/elm-format-darwin-arm64@0.8.8-1": {
-      "integrity": "sha512-VDu3CRajhB/Sax+CEU4PhIzErBZv8vVxbk9Sk8seUHa1ngfICa3Ejoq3PhnoOFKYF1v1sSxNOC2RnUzvd/9bUw==",
-      "os": ["darwin"],
-      "cpu": ["arm64"]
-    },
-    "@avh4/elm-format-darwin-x64@0.8.8-1": {
-      "integrity": "sha512-9NAzi3HUBSHEIx3Nje+a6wFcv6RDKv2PO0OUNcV/XlS4Sou3r89xsYAVAXS8mi4+CKTdscyfSSkgGd8qiCCxAw==",
-      "os": ["darwin"],
-      "cpu": ["x64"]
-    },
-    "@avh4/elm-format-linux-arm64@0.8.8-1": {
-      "integrity": "sha512-VNuXYphgxtnk7Gw+VBgWBeA9k8wKSo9r/O2F7udgurokYLO8S+RGhLHgD9mb6Yecv/veWz4v9n/O0IggH/BOCQ==",
-      "os": ["linux"],
-      "cpu": ["arm64"]
-    },
-    "@avh4/elm-format-linux-x64@0.8.8-1": {
-      "integrity": "sha512-IvtmUTDw/V5mBeglLgtQMzWZPc0QvmqUmoJ+vipxYii3DJ/1KV2drtpvlLuFdBlFrehUivtrh4HhOTsdGXxyXQ==",
-      "os": ["linux"],
-      "cpu": ["x64"]
-    },
-    "@avh4/elm-format-win32-x64@0.8.8-1": {
-      "integrity": "sha512-qGYZM2oJFSVQ80Tayk1v15ba7PWCU3B89EkA3Fy4YQasvtA+UrYYR5Bv7MRF4kn6Zp7oSDk4FhknURFsZWZ7kg==",
-      "os": ["win32"],
-      "cpu": ["x64"]
     },
     "@cbor-extract/cbor-extract-darwin-arm64@2.2.3": {
       "integrity": "sha512-qpUy9Yoisi6a7QHOVa+AlnqfN7eVstSRhpLwiLnwi6i3SNLkM5D2Z7MXl4LC5nUGA77mZEt479cPH3u8GD163Q==",
@@ -556,18 +530,6 @@
         "domelementtype@3.0.0",
         "domhandler@6.0.1"
       ]
-    },
-    "elm-format@0.8.8": {
-      "integrity": "sha512-OJYUtVnepuy8UZdnL5OCjSxUY5+dIGP2NdWTB6icxVVOOH0b8MpJIijTPsGW+ztnv9yzSoTK0dhCuVDh+AGhNQ==",
-      "optionalDependencies": [
-        "@avh4/elm-format-darwin-arm64",
-        "@avh4/elm-format-darwin-x64",
-        "@avh4/elm-format-linux-arm64",
-        "@avh4/elm-format-linux-x64",
-        "@avh4/elm-format-win32-x64"
-      ],
-      "scripts": true,
-      "bin": true
     },
     "elm@0.19.2-0": {
       "integrity": "sha512-a2N4WJ6ge+cXOemAgo6tu8gN17cIzzitYoPcJRpvbiPbay1+BfQAv9wyWtgTyR3YkrduN5oQwzLgSIaUBZwjYQ==",
@@ -1284,7 +1246,6 @@
       "npm:@electric-sql/pglite@~0.5.4",
       "npm:alasql@^4.17.3",
       "npm:croner@10.0.1",
-      "npm:elm-format@~0.8.8",
       "npm:elm@0.19.2-0",
       "npm:esbuild@~0.25.10",
       "npm:fast-xml-parser@^5.12.0",

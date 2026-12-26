@@ -170,9 +170,9 @@ export const glue = async (
   } = {},
 ) => {
   await ensureDist();
-  // Resolved before the window exists, for the reason `boot` gives above.
+  // Resolved before the window exists, for the reason `boot` in page_harness.ts gives.
   const evalElm = await compiled();
-  // No `pretendToBeVisual`, for the reason `boot` gives above.
+  // No `pretendToBeVisual`, for the reason `boot` in page_harness.ts gives.
   const dom = new JSDOM(`<!doctype html><html><body><div id="elm"></div></body></html>`, {
     url,
   });

@@ -170,7 +170,7 @@ export const PORTALS = [
         });
       }
       const rank = { ordered: 0, brewing: 1, ready: 2 };
-      const sorted = [...s.orders].sort((a, b) => (rank[a.status] ?? 3) - (rank[b.status] ?? 3));
+      const sorted = [...s.orders].sort((a, b) => rank[a.status] - rank[b.status]);
       return {
         cols: [
           { key: 0, name: "customer", type: "text" },

@@ -70,7 +70,7 @@ from jsonb_to_recordset(replace($$[
   "name": "github prs/issues",
   "cols": {
     "id": "text",
-    "number": "number",
+    "number": "num",
     "title": "text",
     "url": "link",
     "avatar": "image",
@@ -82,9 +82,9 @@ from jsonb_to_recordset(replace($$[
     "assignee_login": "text",
     "milestone": "text",
     "comments": "text",
-    "created_at": "datetime",
-    "updated_at": "datetime",
-    "closed_at": "datetime",
+    "created_at": "timestamp",
+    "updated_at": "timestamp",
+    "closed_at": "timestamp",
     "author_association": "text",
     "type": "text",
     "draft": "text",
@@ -109,7 +109,7 @@ from jsonb_to_recordset(replace($$[
     "low_24h": "usd",
     "change_24h": "usd",
     "ath": "usd",
-    "ath_date": "datetime"
+    "ath_date": "timestamp"
   },
   "code":
   "\n  search / return (\n    image,\n    market_cap_rank as rank,\n    name,\n    symbol,\n    current_price as price,\n    market_cap,\n    high_24h,\n    low_24h,\n    price_change_percentage_24h as change_24h,\n    ath,\n    ath_date\n  )\n  from http(\n    'https://api.coingecko.com/api/v3/coins/markets',\n    @{vs_currency:'usd', `order`:'market_cap_desc', per_page:100}\n  )\n  "
@@ -135,8 +135,8 @@ from jsonb_to_recordset(replace($$[
     "author": "text",
     "points": "num",
     "comments": "num",
-    "created_at": "datetime",
-    "updated_at": "datetime"
+    "created_at": "timestamp",
+    "updated_at": "timestamp"
   },
   "code":
   "\n  search hits/ return (\n    story_id as id,\n    url,\n    title,\n    author,\n    points,\n    num_comments as comments,\n    created_at,\n    updated_at\n  )\n  from http(\n    'https://hn.algolia.com/api/v1/search',\n    @{`query`:(coalesce(@params->(''),'example'))}\n  )\n  "
@@ -149,7 +149,7 @@ from jsonb_to_recordset(replace($$[
     "author": "text",
     "hn_url": "link",
     "url": "link",
-    "published_at": "datetime"
+    "published_at": "timestamp"
   },
   "code":
   "\n  search items/ return (\n    title,\n    author->name as author,\n    external_url as hn_url,\n    url,\n    date_published as published_at\n  )\n  from http('https://corsproxy.io/?url=https://hnrss.org/frontpage.jsonfeed')\n  "
@@ -161,8 +161,8 @@ from jsonb_to_recordset(replace($$[
     "id": "link",
     "title": "text",
     "summary": "text",
-    "published": "datetime",
-    "updated": "datetime",
+    "published": "timestamp",
+    "updated": "timestamp",
     "authors": "text",
     "cat": "text"
   },
@@ -187,7 +187,7 @@ from jsonb_to_recordset(replace($$[
     "ups": "int",
     "downs": "int",
     "comms": "int",
-    "created": "datetime",
+    "created": "timestamp",
     "subreddit": "text",
     "subs": "int",
     "title": "text",
@@ -211,7 +211,7 @@ from jsonb_to_recordset(replace($$[
     "ups": "int",
     "downs": "int",
     "comms": "int",
-    "created": "datetime",
+    "created": "timestamp",
     "subreddit": "text",
     "subs": "int",
     "title": "text",
@@ -233,9 +233,9 @@ from jsonb_to_recordset(replace($$[
     "url": "link",
     "question": "text",
     "creatorUsername": "text",
-    "createdTime": "datetime",
-    "closeTime": "datetime",
-    "resolutionTime": "datetime",
+    "createdTime": "timestamp",
+    "closeTime": "timestamp",
+    "resolutionTime": "timestamp",
     "resolution": "text",
     "totalLiquidity": "float",
     "volume": "float",
@@ -253,9 +253,9 @@ from jsonb_to_recordset(replace($$[
     "url": "link",
     "question": "text",
     "creatorUsername": "text",
-    "createdTime": "datetime",
-    "closeTime": "datetime",
-    "resolutionTime": "datetime",
+    "createdTime": "timestamp",
+    "closeTime": "timestamp",
+    "resolutionTime": "timestamp",
     "resolution": "text",
     "outcomeType": "text",
     "totalLiquidity": "float",
@@ -275,7 +275,7 @@ from jsonb_to_recordset(replace($$[
     "thumb": "image", 
     "title": "text",
     "publisher": "text",
-    "publishedAt": "datetime",
+    "publishedAt": "timestamp",
     "tickers": "text"
   },
   "code":
@@ -302,7 +302,7 @@ from jsonb_to_recordset(replace($$[
     "thumb": "image",
     "name": "text",
     "location": "text",
-    "signup": "datetime",
+    "signup": "timestamp",
     "twitch": "link",
     "hitbox": "link",
     "youtube": "link",
@@ -321,7 +321,7 @@ from jsonb_to_recordset(replace($$[
     "trackUrl": "link",
     "feedUrl": "link",
     "artworkUrl100": "image",
-    "releaseDate": "datetime",
+    "releaseDate": "timestamp",
     "genre": "text"
   },
   "code":

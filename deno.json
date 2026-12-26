@@ -60,7 +60,6 @@
     "alasql": "npm:alasql@^4.17.3",
     "croner": "npm:croner@10.0.1",
     "elm": "npm:elm@0.19.2-0",
-    "elm-format": "npm:elm-format@^0.8.8",
     "pg-gateway": "npm:pg-gateway@^0.3.0-beta.4",
     "stripe": "npm:stripe@22.5.0",
     "xlsx": "npm:@e965/xlsx@0.20.3"

@@ -907,19 +907,6 @@
 
           alasql.options.modifier = "RECORDSET";
           register(alasql);
-          for (
-            const type of [
-              "image",
-              "link",
-              "usd",
-              "percentage",
-              "date",
-              "int",
-              "float",
-            ]
-          ) {
-            alasql.fn[type] = (data) => ({ type, data });
-          }
           // The resolver lives in /page.mjs so a test can drive it: everything it
           // needs from this file is the library map and a way to find a document.
           const { runSql } = sheets(
@@ -1295,8 +1282,6 @@
                     id,
                     data: {
                       doc: JSON.parse(msg.data),
-                      handle: null,
-                      patchInfo: null,
                       patches: [],
                     },
                   });
@@ -1913,7 +1898,7 @@
                 applyPatches(d.data, patches);
                 // No patches: the port speaks automerge's, and these are ours.
                 // A bundled sheet is small enough to decode again.
-                app.ports.docChanged.send({ id, data: { doc: d, handle: null, patchInfo: null, patches: [] } });
+                app.ports.docChanged.send({ id, data: { doc: d, patches: [] } });
                 if (type === "query") runQuery(id, d.data[0]);
                 return;
               }
@@ -1955,7 +1940,7 @@
               if (bundled) {
                 const d = { ...bundled };
                 applyPatches(d.data, patches);
-                app.ports.docChanged.send({ id, data: { doc: d, handle: null, patchInfo: null, patches: [] } });
+                app.ports.docChanged.send({ id, data: { doc: d, patches: [] } });
               } else if (!held) {
                 if (!sheet)
                   throw new Error(

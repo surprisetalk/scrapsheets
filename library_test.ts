@@ -448,6 +448,8 @@ Deno.test("the palette subscribes to the sheet that is open, and builds a cohort
     `a page that does not know the account has nowhere to address an alert, got: ${rows().join("|")}`,
   );
   await key(doc.getElementById("palette"), { key: "Escape" });
+  assertEquals(doc.getElementById("palette"), null, "Escape closes it");
+  assertEquals(doc.location.pathname, "/table:countries", "and nothing was opened");
 
   // The other verb that only means something over the sheet that is open. It
   // needs no login, unlike subscribing: the fields it sends carry no address
@@ -860,7 +862,7 @@ Deno.test("Ctrl+/ opens the shortcut sheet and Escape closes it", async () => {
 });
 
 Deno.test("the library says which feeds ran and which are failing", async () => {
-  const { app, all, settle, doc } = await boot("http://localhost/");
+  const { app, all, settle, doc, text } = await boot("http://localhost/");
   // The header row is the one carrying the sort handles; a column's position is
   // read off it rather than counted, so a column added before it cannot silently
   // move what these assertions read.
@@ -878,6 +880,10 @@ Deno.test("the library says which feeds ran and which are failing", async () => 
   // one over every sheet would read as a library where nothing is wrong.
   assert(!columns().includes("freshness"), `expected no freshness column yet, got: ${columns().join("|")}`);
 
+  const chip = () => all("a.chip").find((a) => a.getAttribute("title") === "query:budget-burn");
+  assert(chip(), "expected the budget demo in the strip");
+  assert(!(chip()?.textContent ?? "").includes("⚠"), "a sheet with no freshness carries no mark");
+
   // Two sheets of the caller's own, which is where a net-http or alert sheet
   // lives; the bundled examples are neither.
   app.ports.librarySynced.send({
@@ -888,6 +894,7 @@ Deno.test("the library says which feeds ran and which are failing", async () => 
   app.ports.freshnessLoaded.send([
     { sheet_id: "net-http:feed", last_run: "2026-08-23T14:02:11.000Z", failures_since_ok: "3", next_run: null },
     { sheet_id: "alert:budget", last_run: null, failures_since_ok: 0, next_run: null },
+    { sheet_id: "query:budget-burn", last_run: "2026-08-23T14:02:11.000Z", failures_since_ok: 2, next_run: null },
   ]);
   await settle();
 
@@ -900,31 +907,15 @@ Deno.test("the library says which feeds ran and which are failing", async () => 
   // else has no freshness, and no freshness is nothing -- not a zero.
   assertEquals(freshnessOf("table:countries"), "");
   assert(all("tbody tr").length > 3, "the library still lists its sheets");
-});
 
-Deno.test("a feed health answer that cannot be read is reported, not swallowed", async () => {
-  // The alternative is a column that quietly shows nothing because the server
-  // renamed a field: a healthy-looking library is the one lie this must not tell.
-  const { app, settle, text } = await boot("http://localhost/");
+  assert((chip()?.textContent ?? "").includes("⚠"), "a failing sheet is marked in the strip");
+  // The title is still the bare id: it is how the strip is read back.
+  assertEquals(chip()?.getAttribute("title"), "query:budget-burn");
+
+  // A renamed field is named, not shown as a healthy library.
   app.ports.freshnessLoaded.send([{ sheet_id: "net-http:feed", last_run: null, failures: 2 }]);
   await settle();
   assert(text().includes("feed health"), `expected the failure named, got: ${text().slice(0, 300)}`);
-});
-
-Deno.test("a failing sheet is marked in the gallery strip, where it is opened from", async () => {
-  const { app, all, settle } = await boot("http://localhost/");
-  const chip = () => all("a.chip").find((a) => a.getAttribute("title") === "query:budget-burn");
-  assert(chip(), "expected the budget demo in the strip");
-  assert(!(chip()?.textContent ?? "").includes("⚠"), "a sheet with no freshness carries no mark");
-
-  app.ports.freshnessLoaded.send([
-    { sheet_id: "query:budget-burn", last_run: "2026-08-23T14:02:11.000Z", failures_since_ok: 2, next_run: null },
-  ]);
-  await settle();
-  assert((chip()?.textContent ?? "").includes("⚠"), "a failing sheet is marked in the strip");
-  // The title is still the bare id: it is how the strip is read back, here and
-  // in the test above.
-  assertEquals(chip()?.getAttribute("title"), "query:budget-burn");
 });
 
 Deno.test("Ctrl+K opens the palette, which jumps to a sheet and runs a command", async () => {
@@ -997,19 +988,6 @@ Deno.test("Ctrl+K opens the palette, which jumps to a sheet and runs a command",
   await key(doc.getElementById("palette"), { key: "Enter" });
   assert(text().includes("Keyboard shortcuts"), "the palette should run the command it offered");
   assert(text().includes("Ctrl/⌘+K"), "and the shortcut sheet should list the palette itself");
-});
-
-Deno.test("Escape closes the palette without running anything", async () => {
-  const { dom, doc, settle } = await boot("http://localhost/table:countries");
-  const at = doc.location.pathname;
-  doc.body.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
-  await settle();
-  const input = doc.getElementById("palette");
-  assert(input, "Ctrl+K should open the palette here too");
-  input.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-  await settle();
-  assertEquals(doc.getElementById("palette"), null, "Escape closes it");
-  assertEquals(doc.location.pathname, at, "and nothing was opened");
 });
 
 // A past version is text in a plain table, drawn over the live sheet. Every key
@@ -2256,26 +2234,17 @@ Deno.test("using takes several sources, a query among them, and each source is a
   assertEquals([...reads.deps.keys()].sort(), ["query:q", "table:o", "table:s"]);
 });
 
-Deno.test("a using clause that is malformed or whose sources disagree is refused by name", async () => {
+Deno.test("a using clause that is malformed, or cycles through another source, is refused by name", async () => {
   const docs = {
     s: snippets(["revenue", "1"]),
-    u: snippets(["revenue", "2"]),
     e: snippets(),
     e2: snippets(),
-    n: snippets(["num", 5 as unknown as string]),
-    noexpr: code("select 'x' as name"),
-    loop: code("using @query:loop select {{a}} as x"),
     ping: code("using @query:pong select 'a' as name, '1' as expr"),
     pong: code("using @query:ping select 'b' as name, '1' as expr"),
   };
   const engine = sheets(alasql, () => ({}), spied(docs).find, spied(docs).heads);
   const refused = (sql: string, ...parts: string[]) => assertRejects(() => answer(engine, sql), Error, parts[0]);
-  await refused("using @table:s, @table:s select 1 as x", "named twice");
   await refused("using @table:s, select {{revenue}} as x", "not a list of snippet sources");
-  await refused("using @table:s, @table:u select {{revenue}} as x", "defined twice");
-  await refused("using @table:n select {{num}} as x", "no text to expand to");
-  await refused("using @query:noexpr select 1 as x", 'no column named "expr"');
-  await refused("using @query:loop select 1 as x", "cycle");
   await refused("using @query:ping select 1 as x", "cycle");
   await refused("using @table:nobody select 1 as x", "nobody");
   assertEquals(await answer(engine, "using @table:e, @table:e2 select 1 as x"), [{ x: 1 }]);
@@ -2337,13 +2306,16 @@ Deno.test("snippet refusals name the row, the path or the fix", async () => {
   const other = await run(snippets(["a", "1"]), "using @portal:s select {{a}}");
   assert(other.includes("table or query"), other);
   const both = await run(snippets(["a", "1"]), "using @table:s, @table:t select {{a}}", { t: snippets(["a", "2"]) });
-  assert(both.includes("@table:s") && both.includes("@table:t") && both.includes('"a"'), both);
+  assert(
+    both.includes("defined twice") && both.includes("@table:s") && both.includes("@table:t") && both.includes('"a"'),
+    both,
+  );
   const again = await run(snippets(["a", "1"]), "using @table:s, @table:s select {{a}}");
-  assert(again.includes("twice") && again.includes("@table:s"), again);
+  assert(again.includes("named twice") && again.includes("@table:s"), again);
   const many = await run(snippets(["a", "1"]), "using @table:s, @table:s1, @table:s2, @table:s3, @table:s4 select 1");
   assert(many.includes("at most 4"), many);
   const shape = await run(snippets(["a", "1"]), "using @query:q select {{a}}", { q: code("select 1 as name") });
-  assert(shape.includes("expr") && shape.includes("@query:q"), shape);
+  assert(shape.includes('no column named "expr"') && shape.includes("@query:q"), shape);
   const loop = await run(snippets(["a", "1"]), "using @query:q select {{a}}", {
     q: code("using @query:q select 'a' as name, '1' as expr"),
   });
@@ -2358,7 +2330,7 @@ Deno.test("snippet refusals name the row, the path or the fix", async () => {
   const badName = await run(snippets(["a b", "1"]), q);
   assert(badName.includes("row 1"), badName);
   const num = await run(snippets(["a", 1]), q);
-  assert(num.includes("row 1") && num.includes("text"), num);
+  assert(num.includes("row 1") && num.includes("no text to expand to"), num);
   for (const body of ["1; drop", "1 -- x", "(1", "1)", "'x", "1 /* x"]) {
     const said = await run(snippets(["z", "1"], ["a", body]), q);
     assert(said.includes("row 2"), `${body}: ${said}`);

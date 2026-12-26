@@ -173,7 +173,6 @@ button.chip:hover {
 }
 
 button.chip {
-  cursor: pointer;
   color: var(--ink, inherit);
 }
 

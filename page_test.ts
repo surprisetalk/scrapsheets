@@ -1,20 +1,5 @@
 // The page, booted — without a browser.
 //
-// jsdom gives Deno a real enough DOM that the compiled Elm in dist/index.js
-// initializes, renders, and responds to clicks. That is the half of the old
-// headless-Chrome tests worth keeping: whether the app comes up and whether the
-// table behaves, rather than whether Chrome can be launched in CI.
-//
-// deno-dom (the library Deno's own web-testing guide reaches for first) is not
-// enough here: it has no `replaceData` on a text node, which is the call Elm's
-// virtual-dom makes to patch text in place, so the first re-render throws.
-//
-// Two harnesses, and the difference matters. `boot` feeds Elm through the ports
-// by hand, mirroring what src/index.html sends; `glue` runs that file's own
-// module script over the same jsdom, so the ports, the browser store and the
-// sync-refusal hook are the real ones. Reach for `boot` for anything about what
-// the page renders, and for `glue` for anything about what the glue does.
-//
 // This file is the table and the query sheet: how they render, sort, arrange and
 // take the keyboard. `library_test.ts` is the other half of the `boot` harness --
 // the library itself, the sheets opened from it, and the parts of src/page.mjs
@@ -38,7 +23,7 @@ import { boot, El, until } from "./page_harness.ts";
 // Only the reading surface goes out: `app`, `click`, `type_`, `fire` and
 // `settle` stay behind the memo. A shared page nobody can write to needs no
 // rule that nobody should -- and the rule was not enforceable, since sending a
-// doc down `docSelected` is what forty other tests in this file do to the page
+// doc down `docSelected` is what other tests in this file do to the page
 // they booted, and doing it to this one replaced the library for every reader
 // after, three tests failing on code nobody had touched.
 let libraryPage: ReturnType<typeof boot> | undefined;
@@ -308,6 +293,10 @@ Deno.test("a share answer that cannot be read says which field failed", async ()
   app.ports.shareLoaded.send({ ...here, action: "hook", hook: { url: "u", secret: "s", repro: "r" } });
   await settle();
   assert(text().includes("You read this sheet without a share"), "a hook answer keeps the no-share line");
+  assert(
+    !text().includes("could not read") && !text().includes("missing, not empty"),
+    "an absent field is not an unreadable one",
+  );
   assertEquals(all("[role=dialog] input[type=email]").length, 0, "and the form stays gone");
 
   // A member with no role. The panel used to keep the last list it understood
@@ -326,14 +315,6 @@ Deno.test("a share answer that cannot be read says which field failed", async ()
   await both.settle();
   assert(both.text().includes("member list"), `expected the member list named, got: ${both.text().slice(0, 400)}`);
   assert(both.text().includes("public flag"), `expected the public flag named too, got: ${both.text().slice(0, 400)}`);
-
-  // A payload about something else is not a failure: a hook answer carries no
-  // member list, and reporting its absence would make every secret an error.
-  // A fresh boot, because the banner stays up until it is dismissed.
-  const quiet = await boot("http://localhost/table:countries");
-  quiet.app.ports.shareLoaded.send({ ...here, action: "hook", hook: { url: "u", secret: "s", repro: "r" } });
-  await quiet.settle();
-  assert(!quiet.text().includes("could not read"), "an absent field is not an unreadable one");
 });
 
 Deno.test("a share answer names the sheet it is about, or it does not land", async () => {
@@ -359,12 +340,11 @@ Deno.test("a share answer names the sheet it is about, or it does not land", asy
 
   // An answer that names neither is the one case this cannot resolve, so it
   // says so rather than guessing which sheet asked.
-  const nameless = await boot("http://localhost/table:countries");
-  nameless.app.ports.shareLoaded.send({ members: [], public: false });
-  await nameless.settle();
+  elsewhere.app.ports.shareLoaded.send({ members: [], public: false });
+  await elsewhere.settle();
   assert(
-    nameless.text().includes("which sheet"),
-    `expected the answer to be refused by name, got: ${nameless.text().slice(0, 400)}`,
+    elsewhere.text().includes("which sheet"),
+    `expected the answer to be refused by name, got: ${elsewhere.text().slice(0, 400)}`,
   );
 
   // A field this action promises but did not send is an error. An absent field

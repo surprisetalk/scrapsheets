@@ -1668,7 +1668,7 @@ export const ACCOUNT_FRAME_BURST = 2 * FRAME_BURST;
 // Keyed by usr_id and swept with the rate-limit buckets. A signed-out socket has
 // only its own bucket: many readers share one office or school address, and one
 // address-wide bucket would close them together (owner decision, run 14).
-export const accountFrames = new Map<string, { tokens: number; lastRefill: number }>();
+const accountFrames = new Map<string, { tokens: number; lastRefill: number }>();
 
 // Who the peers of a document see. A signed-in account is its usr.name (or
 // "someone"), with one colour per usr_id; a signed-out reader is "guest" and
@@ -4031,17 +4031,6 @@ const expand = async (
   format: "gzip" | "deflate-raw",
   source: string,
 ): Promise<Uint8Array<ArrayBuffer>> => {
-  // Handed something that is not bytes, this would throw a TypeError inside the
-  // stream and be caught below as "the host sent a bad body", which blames a
-  // sender for a bug in here. A wrong argument is ours and crashes as ours.
-  if (!(raw instanceof Uint8Array)) {
-    throw new Error(explain("expand() was handed something that is not bytes.", {
-      Received: show(raw),
-      Expected: "a Uint8Array of the compressed body",
-      Source: `an internal call about ${source}`,
-      Fix: "pass the bytes rather than the response or the text",
-    }));
-  }
   // Sliced before the stream exists, so `pull` can only dequeue and the catch
   // below can only be about the decompressor.
   const slices: Uint8Array<ArrayBuffer>[] = [];

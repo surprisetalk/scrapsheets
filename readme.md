@@ -110,12 +110,12 @@ A net-http sheet is a feed. Its settings:
 
 ## polite scraper
 
-Every request this server makes to somebody else's host carries the user agent `Scrapsheets/1.0 (+this page)`. It is the
-poller behind net-http sheets and the page's `/proxy`, and nothing else. The poller asks one host at most once per
-`HOST_GAP_MS` (`main.ts` names the number) however many sheets point there. It reads a feed that answers in pages to its
-end within that one poll, bounded by `PAGE_MAX`. It honours `Retry-After` for every sheet on that host, it follows at
-most five redirects, and it stops retrying a feed after three failures in a row. To keep it off a host, block that user
-agent; to ask about it, open an issue here.
+Every request to a URL that a user names carries the user agent `Scrapsheets/1.0 (+this page)`: feeds, pre-flight,
+`/proxy`, webhooks and alert URLs. The poller asks one host at most once per `HOST_GAP_MS` (`main.ts` names the number)
+however many sheets point there. It reads a feed that answers in pages to its end within that one poll, bounded by
+`PAGE_MAX`. It honours `Retry-After` for every sheet on that host, it follows at most five redirects, and it stops
+retrying a feed after three failures in a row. To keep it off a host, block that user agent; to ask about it, open an
+issue here.
 
 ## Architecture notes
 
@@ -172,8 +172,8 @@ that file. Keep the jsdom pairs even in boots: `grep -c "await boot(" page_test.
 - `sync_test.ts` — what arrives from outside: a CSV chosen or dropped, a socket report, a fork, a real automerge
   document and its history, promote (on `realRepo`; a second repo from `link()` edits the source), the row and column
   verbs, and `src/sw.js` over a hand-made `self`, `caches` and `fetch`.
-- `page_harness.ts` — shared by the four jsdom files: compiled Elm, window globals, `boot`, `rendered()`, `until`,
-  `settle(ms)`, the page-side engine. Refuses a `dist` older than `src`.
+- `page_harness.ts` — shared by the four jsdom files: compiled Elm, window globals, `boot` and its `settle(ms)`,
+  `until`, the page-side engine. Refuses a `dist` older than `src`.
 - `glue_harness.ts` — `glue()` runs `index.html`'s module script over jsdom with `fetch` and `WebSocket` recorded.
   `holdTimers()` holds every timer of a second or more until the test fires it: play a race or a timeout with it and a
   promise in `docs` or `respond`, never with a wait. `docs` hands it a synced document. `realRepo` swaps in real
