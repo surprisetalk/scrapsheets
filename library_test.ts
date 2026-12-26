@@ -1859,6 +1859,11 @@ Deno.test("a proposed column check is graded over every row by the server's engi
   // A numeric string counts as its number, spaces trimmed; a blank string is blank, not 0.
   assert(ask({ max: 3 }, "k", [col("int")], { k: " 5 " }).error?.includes("above its max"));
   assertEquals(ask({ min: 1 }, "k", [col("int")], { k: "  " }).error, undefined);
+  // unique, min and max read a cell as the number a query loads, a duration's h:mm included.
+  assert(ask({ unique: true }, "k", [col("num")], { k: "5" }, { k: 5 }).error?.includes("row 2"));
+  assert(ask({ unique: true }, "k", [col("duration")], { k: "1:00" }, { k: 3600 }).error?.includes("row 2"));
+  assert(ask({ max: 60 }, "k", [col("duration")], { k: "2:00" }).error?.includes("above its max"));
+  assertEquals(ask({ min: 60, unique: true }, "k", [col("duration")], { k: "2:00" }, { k: "2:01" }).error, undefined);
   // [] is blank to required.
   assert(ask({ required: true }, "k", [col("multi:a,b")], { k: [] }).error?.includes("required"));
   // {} clears the rule even where the old rule held the cells to enum options.
@@ -2518,21 +2523,21 @@ Deno.test("describe reports a sheet whose cells are wrong, and select still will
   const bad = {
     doc: {
       type: "table",
-      data: [{ 0: { key: "0", name: "amount", type: "usd" } }, { 0: 10 }, { 0: "n/a" }],
+      data: [{ 0: { key: "0", name: "amount", type: "usd" } }, { 0: "  " }, { 0: 10 }, { 0: "n/a" }],
     },
   };
   const engine = () =>
     sheets(alasql, () => ({ ...shelf, "table:bad": bad } as Record<string, unknown>), () => Promise.resolve(undefined));
 
   const { data } = await engine().runSql("describe @table:bad", { "": null });
-  assertEquals(data, [{ column: "amount", type: "usd", rows: 2, nulls: 0, sample: "10" }]);
+  assertEquals(data, [{ column: "amount", type: "usd", rows: 3, nulls: 1, sample: "10" }]);
 
   try {
     await engine().runSql("select sum(amount) from @table:bad", { "": null });
     throw new Error("a sum over a column holding text should not be answered");
   } catch (err) {
     const said = (err as Error).message;
-    assert(said.includes(`"n/a"`) && said.includes("row 2"), said);
+    assert(said.includes(`"n/a"`) && said.includes("row 3"), said);
   }
 });
 

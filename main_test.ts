@@ -3611,6 +3611,9 @@ Deno.test(async function allTests(t) {
         [`select a.eur from @${eur} a, @${gbp} b where not a.eur = b.gbp`, "the where clause"],
         [`select a.eur from @${eur} a, @${gbp} b where a.eur between 1 and b.gbp`, "the where clause"],
         [`select a.eur from @${eur} a, @${gbp} b where a.eur in (2, b.gbp)`, "the where clause"],
+        [`select a.eur from @${eur} a, @${gbp} seen where 1 in (seen.gbp, a.eur)`, "the where clause"],
+        [`select a.eur from @${eur} a, @${gbp} b where 1 < (a.eur + b.gbp)`, "the where clause"],
+        [`select a.eur from @${eur} a, @${gbp} b where 1 < (a.eur - b.gbp)`, "the where clause"],
         [
           `select case when 1 = 1 then case when 2 = 2 then a.eur else 0 end else b.gbp end from @${eur} a, @${gbp} b`,
           "a case",
@@ -3633,6 +3636,7 @@ Deno.test(async function allTests(t) {
         `select a.eur from @${eur} a, @${gbp} b where (a.eur > 1 and (b.gbp < 2)) or a.eur is null`,
         `select a.eur from @${eur} a, @${gbp} b where a.eur between 1 and 5 and b.gbp in (1, 2)`,
         `select a.eur from @${eur} a join @${eur} b on a.eur = b.eur`,
+        `select a.eur from @${eur} a, @${gbp} b where a.eur > (b.gbp * 2 - 1) and 'x' in ('b.gbp - a.eur', 'y')`,
       ]
     ) {
       const ok = await ask(jwt, code);

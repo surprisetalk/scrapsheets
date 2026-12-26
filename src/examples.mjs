@@ -3153,7 +3153,7 @@ const QUERIES = {
     system: true,
     doc: QuerySql(
       { days_left: "int", on_hand: "int", reorder_point: "int", unit_cost: "usd", restock_cost: "usd" },
-      "select sku, reagent, lot, expires_on, date_diff('day', @table:assumptions.as_of, expires_on) as days_left, on_hand, reorder_point, unit_cost, round((reorder_point * 2 - on_hand) * unit_cost, 2) as restock_cost, case when date_diff('day', @table:assumptions.as_of, expires_on) < 0 then 'expired' when on_hand <= reorder_point then 'below reorder point' else 'expiring soon' end as reason from @table:reagents where date_diff('day', @table:assumptions.as_of, expires_on) < 60 or on_hand <= reorder_point order by days_left",
+      "select sku, reagent, lot, expires_on, date_diff('day', @table:assumptions.as_of, expires_on) as days_left, on_hand, reorder_point, unit_cost, case when reorder_point * 2 > on_hand then round((reorder_point * 2 - on_hand) * unit_cost, 2) else 0 end as restock_cost, case when date_diff('day', @table:assumptions.as_of, expires_on) < 0 then 'expired' when on_hand <= reorder_point then 'below reorder point' else 'expiring soon' end as reason from @table:reagents where date_diff('day', @table:assumptions.as_of, expires_on) < 60 or on_hand <= reorder_point order by days_left",
     ),
   },
   // Margin per acre, with the hardiness zone joined in as a temperature band
@@ -3205,7 +3205,7 @@ const QUERIES = {
     system: true,
     doc: QuerySql(
       { score: "num" },
-      "select p.party as adverse_party, p.matter_id as on_matter, m2.client as also_our_client, m2.matter_id as client_matter, round(similarity(p.party, m2.client), 2) as score from @table:matter-parties p join @table:matters m1 on m1.matter_id = p.matter_id join @table:matters m2 on m2.client <> m1.client where similarity(p.party, m2.client) >= 0.45 order by score desc, adverse_party",
+      "select p.party as adverse_party, p.role, p.matter_id as on_matter, m2.client as also_our_client, m2.matter_id as client_matter, round(similarity(p.party, m2.client), 2) as score from @table:matter-parties p join @table:matters m1 on m1.matter_id = p.matter_id join @table:matters m2 on m2.client <> m1.client where similarity(p.party, m2.client) >= 0.45 order by score desc, adverse_party",
     ),
   },
   // The conflicts a fuzzy match alone misses. "Bill Achebe" against "William
@@ -3218,7 +3218,7 @@ const QUERIES = {
     system: true,
     doc: QuerySql(
       { raw_score: "num", unfolded_score: "num" },
-      "select p.party as adverse_party, p.matter_id as on_matter, m2.client as also_our_client, m2.matter_id as client_matter, n.nickname, n.formal, round(similarity(p.party, m2.client), 2) as raw_score, round(similarity(replace(p.party, n.nickname, n.formal), m2.client), 2) as unfolded_score from @table:matter-parties p join @table:matters m1 on m1.matter_id = p.matter_id join @table:nicknames n on p.party like n.nickname + ' %' join @table:matters m2 on m2.client <> m1.client where similarity(replace(p.party, n.nickname, n.formal), m2.client) >= 0.6 and similarity(p.party, m2.client) < 0.6 order by unfolded_score desc, adverse_party",
+      "select p.party as adverse_party, p.role, p.matter_id as on_matter, m2.client as also_our_client, m2.matter_id as client_matter, n.nickname, n.formal, round(similarity(p.party, m2.client), 2) as raw_score, round(similarity(replace(p.party, n.nickname, n.formal), m2.client), 2) as unfolded_score from @table:matter-parties p join @table:matters m1 on m1.matter_id = p.matter_id join @table:nicknames n on p.party like n.nickname + ' %' join @table:matters m2 on m2.client <> m1.client where similarity(replace(p.party, n.nickname, n.formal), m2.client) >= 0.6 and similarity(p.party, m2.client) < 0.6 order by unfolded_score desc, adverse_party",
     ),
   },
   // The obligation calendar. A contract's term end is not the deadline — the
@@ -4587,6 +4587,7 @@ const zipRanges = Table(
   ["DC", "202", "205"],
   ["FL", "320", "349"],
   ["GA", "300", "319"],
+  ["GA", "398", "399"],
   ["HI", "967", "968"],
   ["ID", "832", "838"],
   ["IL", "600", "629"],

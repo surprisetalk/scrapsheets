@@ -281,13 +281,14 @@ is `postgresql://postgres@127.0.0.1:5434/postgres`; tests need none. Deploy firs
 - **A column's check runs at both write doors.** `check: { required, unique, min, max }` sits beside `type` in
   `data[0]`. `checkConstraints()` runs in `POST /sheet/:id` and `write_cells`, after `checkColumnTypes` and before
   `spend`, so a refusal writes and spends nothing. It blames only the rows the write touched; `unique` compares them
-  with every row, ignores blanks and matches the exact value; `min` and `max` need a numeric column and read a numeric
-  string there as its number. An `enum:` column is held to its options only where a check is present (`{}` counts, so
-  the panel deletes an empty check). A check that cannot be read refuses every write. Rows are keyed by column name
-  inside it. The socket does not enforce it: an edit that arrives over sync cannot be refused. The page runs it on its
-  own edits as advice, never on a peer's. `readImport` makes new sheets whose columns carry no check, and
-  `POST /net/:id` stores a body as a text row of `net`, which has no columns, so neither door has a check to run. The
-  column panel runs the same function through `checkAnswer()` before it writes a rule.
+  with every row, ignores blanks and matches the exact value; `min` and `max` need a numeric column. All three read a
+  numeric column's text as the number a query loads (`cellNumber()`, a duration's `h:mm` included). An `enum:` column is
+  held to its options only where a check is present (`{}` counts, so the panel deletes an empty check). A check that
+  cannot be read refuses every write. Rows are keyed by column name inside it. The socket does not enforce it: an edit
+  that arrives over sync cannot be refused. The page runs it on its own edits as advice, never on a peer's. `readImport`
+  makes new sheets whose columns carry no check, and `POST /net/:id` stores a body as a text row of `net`, which has no
+  columns, so neither door has a check to run. The column panel runs the same function through `checkAnswer()` before it
+  writes a rule.
 - **Language-boundary copies.** `browser_test.ts` reads both sides as source text and fails on drift, compared as sets:
   - `CHART_KINDS` (`src/sql.mjs`) ↔ `kindSpec` (`Main.elm`)
   - `NET_METHODS` (`main.ts`) ↔ `netMethods`
@@ -666,6 +667,10 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   it. `checkColumnTypes()` is where a cell becomes its column's type. A `duration` cell holds seconds; in a duration
   column the function also reads `h:mm` and `h:mm:ss`. `selectTypes()` and `WINDOW_TYPES` type a result off its select
   item.
+- Dates: everything is UTC. `date()` is the one reader: a text that names no zone is UTC, and one with an offset or a
+  zone's name keeps its instant. `register()` replaces AlaSQL's own date functions that read the host's zone (`year()`
+  to `second()`, `dayofweek()`, `date()`, `now()`, `curdate()` and their synonyms, `dateadd()`, `datediff()`, a cast to
+  a date), which answer a blank for a blank and refuse a text that is not a date.
 - Business days: `weekday()` is the one definition, Monday to Friday in UTC, holidays included; `business_days()` counts
   through it. `nthWeekday(year, month, n)` answers the day of the nth weekday, from the end when n is negative, or null
   when the month holds fewer. `nextDue()` in `main.ts` is its only caller.
@@ -686,9 +691,9 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 - A query is a stranger's code, and AlaSQL compiles it to JavaScript text. `confine()` in `register()` wraps
   `alasql.parse`: `checkParts()` passes one select, or one `search` with the selectors in `SELECTORS`, made of the kinds
   in `PARTS`, with no quote, backslash or line break in a name. AlaSQL's file, URL and table readers are deleted, its
-  statement cache is off, its variables are cleared before each parse but for `params`, `->` reads own fields only, and
-  a method call, an `into`, a `with` and a second statement are refused. A new kind of expression needs a name in
-  `PARTS` and a hostile case in "a query is one select of data".
+  statement cache is off, its variables are cleared before each parse but for `params`, `->` and `json_extract()` read
+  own fields only, and a method call, an `into`, a `with` and a second statement are refused. A new kind of expression
+  needs a name in `PARTS` and a hostile case in "a query is one select of data".
 - Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; the
   arms of the statement's own `union all` add, and any other set operator multiplies; `range()` is refused; a `series()`
   counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its synonyms, one

@@ -116,14 +116,23 @@ const pair = (fn, xs_, ys_) => {
 
 // --- dates
 //
-// Everything is UTC. AlaSQL's own now()/dateadd() throw on its internal date
-// wrapper, so these replace them rather than extend them.
+// Everything is UTC. AlaSQL's own date functions read the host's zone, so register() replaces each one that does.
 
 const UNITS = ["year", "quarter", "month", "week", "day", "hour", "minute", "second"];
 const DAY = 86400000;
 
+// ECMAScript reads a date-time with no zone as local time, so a text that names none is given UTC. AlaSQL's DATE() takes
+// 20260816, and its cast(x as datetime) writes dots.
+const ISO = /^(\d{4})([-.]?)(\d\d)\2(\d\d)(?:[T ](\d\d:\d\d(?::\d\d(?:\.\d+)?)?))?$/i;
+const ZONED = /(?:\d ?Z|\b(?:GMT|UTC?|[ECMP][SD]T)\b.*|:\d\d(?:\.\d+)? ?[-+]\d\d(?::?\d\d)?)$/i;
+const instant = (text) => {
+  const t = text.trim(), iso = ISO.exec(t);
+  if (iso) return new Date(`${iso[1]}-${iso[3]}-${iso[4]}T${iso[5] ?? "00:00"}Z`);
+  return new Date(ZONED.test(t) ? t : `${t} UTC`);
+};
+
 const date = (fn, v) => {
-  const d = v instanceof Date ? v : new Date(typeof v === "number" ? v : str(fn, "date", v));
+  const d = v instanceof Date ? v : typeof v === "number" ? new Date(v) : instant(str(fn, "date", v));
   if (Number.isNaN(d.getTime())) {
     throw fail(
       `${fn}() date`,
@@ -801,7 +810,7 @@ export const describeRows = (id, cols, rows) => {
   }
   return cols.map((col) => {
     const vals = rows.map((row) => row[col.name]);
-    const filled = vals.filter((v) => v !== null && v !== undefined && v !== "");
+    const filled = vals.filter((v) => !absent(v));
     return {
       column: col.name,
       type: typeof col.type === "string" ? col.type : JSON.stringify(col.type),
@@ -1037,6 +1046,17 @@ export const multiOptions = (type) =>
     ? type.slice(6).split(",").map((x) => x.trim()).filter(Boolean)
     : null;
 
+// The number a cell of a numeric column stands for, or NaN. A duration also reads the h:mm[:ss] that formatNumber in
+// src/Main.elm writes, so a cell typed the way it is shown lands as its seconds.
+const cellNumber = (type, v) => {
+  if (typeof v === "number") return v;
+  if (typeof v !== "string") return NaN;
+  const n = Number(v.trim());
+  if (Number.isFinite(n)) return n;
+  const clock = canonicalType(type) === "duration" ? /^(-?)(\d+):([0-5]\d)(?::([0-5]\d))?$/.exec(v.trim()) : null;
+  return clock ? (clock[1] ? -1 : 1) * (Number(clock[2]) * 3600 + Number(clock[3]) * 60 + Number(clock[4] ?? 0)) : NaN;
+};
+
 export const checkColumnTypes = (id, cols, rows) => {
   for (const col of cols) {
     // A type nobody knows used to take the `continue` below, which is a column
@@ -1081,7 +1101,6 @@ export const checkColumnTypes = (id, cols, rows) => {
       continue;
     }
     if (!numericType(col.type)) continue;
-    const duration = canonicalType(col.type) === "duration";
     for (let i = 0; i < rows.length; i++) {
       const v = rows[i][col.name];
       if (absent(v)) {
@@ -1091,21 +1110,13 @@ export const checkColumnTypes = (id, cols, rows) => {
       if (typeof v === "number") continue;
       // Finite, not merely a number: "Infinity" parses and then serializes to
       // null in every export, which is a blank the sheet never held.
-      if (typeof v === "string" && Number.isFinite(Number(v.trim()))) {
-        rows[i][col.name] = Number(v.trim());
-        continue;
-      }
-      // A duration also reads the h:mm[:ss] that formatNumber in src/Main.elm
-      // writes, so a cell typed the way it is shown lands as its seconds.
-      const clock = duration && typeof v === "string" ? /^(-?)(\d+):([0-5]\d)(?::([0-5]\d))?$/.exec(v.trim()) : null;
-      const seconds = clock &&
-        (clock[1] ? -1 : 1) * (Number(clock[2]) * 3600 + Number(clock[3]) * 60 + Number(clock[4] ?? 0));
-      if (Number.isFinite(seconds)) {
-        rows[i][col.name] = seconds;
+      const n = cellNumber(col.type, v);
+      if (Number.isFinite(n)) {
+        rows[i][col.name] = n;
         continue;
       }
       throw new Error(explain(`Column "${col.name}" of @${id} holds a value its type does not allow.`, {
-        Expected: duration
+        Expected: canonicalType(col.type) === "duration"
           ? `${col.type}, so a number of seconds, h:mm, h:mm:ss or a blank`
           : `${col.type}, so a number or a blank`,
         Received: show(v),
@@ -1163,13 +1174,18 @@ export const checkConstraints = (id, cols, rows, touched) => {
     const options = typeof col.type === "string" && col.type.startsWith("enum:")
       ? col.type.slice(5).split(",").map((x) => x.trim()).filter(Boolean)
       : null;
+    // A text cell of a numeric column is the number a query loads, so "5" and 5 are one value.
+    const key = (v) => {
+      const n = numericType(col.type) ? cellNumber(col.type, v) : NaN;
+      return JSON.stringify(Number.isFinite(n) ? n : v);
+    };
     // value -> the first two rows that hold it, so a touched row finds a twin that is not itself.
     const seen = new Map();
     if (check.unique) {
       for (let i = 0; i < rows.length; i++) {
         const v = rows[i][col.name];
         if (blank(v)) continue;
-        const k = JSON.stringify(v);
+        const k = key(v);
         const at = seen.get(k);
         if (!at) seen.set(k, [i]);
         else if (at.length < 2) at.push(i);
@@ -1194,12 +1210,7 @@ export const checkConstraints = (id, cols, rows, touched) => {
           Fix: `use one of those, or add the option to the column's type`,
         });
       }
-      // A number the column holds as text counts as that number, as the page reads it.
-      const n = typeof v === "number"
-        ? v
-        : typeof v === "string" && numericType(col.type) && Number.isFinite(Number(v.trim()))
-        ? Number(v.trim())
-        : NaN;
+      const n = numericType(col.type) ? cellNumber(col.type, v) : NaN;
       if (check.min !== undefined && n < check.min) {
         throw refuse(`Column "${col.name}" of @${id} holds a value below its min.`, {
           Expected: `at least ${check.min}, which the column's check says as min`,
@@ -1215,7 +1226,7 @@ export const checkConstraints = (id, cols, rows, touched) => {
         });
       }
       if (check.unique) {
-        const twin = seen.get(JSON.stringify(v)).find((j) => j !== i);
+        const twin = seen.get(key(v)).find((j) => j !== i);
         if (twin !== undefined) {
           throw refuse(`Column "${col.name}" of @${id} must be unique, and this value is already in row ${twin + 1}.`, {
             Expected: `a value no other row holds, since the column's check says unique`,
@@ -1318,7 +1329,7 @@ const SERIES_ENDS = new RegExp(
 );
 const seriesEnd = (text) => {
   const call = text.match(/^[[`]?(date_add|date_trunc)[\]`]?\s*\(([^,]*),(?:([^,]*),)?([^,]*)\)$/i);
-  if (!call) return /^['"]/.test(text) ? new Date(text.slice(1, -1)) : new Date();
+  if (!call) return /^['"]/.test(text) ? instant(text.slice(1, -1)) : new Date();
   const [, name, unit, n, of] = call;
   // AlaSQL's own DATE_ADD is another function, and only date_add() takes a count.
   if ((name === "date_add") !== (n !== undefined) || name !== name.toLowerCase()) return null;
@@ -2395,7 +2406,7 @@ const SELECT_TYPES = {
 // A cast is the one expression whose type is stated rather than inferred — but
 // only where AlaSQL performs the cast. `cast(x as text)`, `as bool` and `as json`
 // pass the value through untouched, and `cast('2026-01-02' as date)` answers the
-// string "26.01.01", so stating a type for any of those would be this bug again
+// string "26.01.02", so stating a type for any of those would be this bug again
 // in a new place. They are absent, which lands them in the fallback.
 const CAST_TYPES = {
   string: "text",
@@ -2653,9 +2664,11 @@ const clauseGroups = (text, hops = 0) => {
     for (let k = 0; k + 1 < cuts.length; k++) {
       const term = text.slice(cuts[k][0] + cuts[k][1], cuts[k + 1][0]).trim();
       const td = topLevel(term);
-      if (/^\(\s*[^s\s]/i.test(term) && closeAt(term, td, 0) === term.length - 1 && !/^\(\s*select\b/i.test(term)) {
+      if (term.startsWith("(") && closeAt(term, td, 0) === term.length - 1 && !/^\(\s*select\b/i.test(term)) {
         terms.push(
-          ...splitAt(term, td, 1, term.length - 1, td[0] + 1).flatMap(([a, b]) => termsOf(term.slice(a, b).trim(), 0)),
+          ...splitAt(term, td, 1, term.length - 1, td[0] + 1).flatMap(([a, b]) =>
+            termsOf(`(${term.slice(a, b).trim()})`, 0)
+          ),
         );
       } else { terms.push(...termsOf(term, 0)); }
     }
@@ -4457,7 +4470,42 @@ export const register = (alasql) => {
   fn.token_set_ratio = (a, b) => jaccard(tokens(str("token_set_ratio", 1, a)), tokens(str("token_set_ratio", 2, b)));
   fn.soundex = (s) => soundex(str("soundex", 1, s));
 
-  // Dates, all UTC.
+  // Dates, all UTC. AlaSQL's own keep their names and answers, read through date(). A blank answers a blank.
+  const std = alasql.stdfn, { CONVERT, DATEADD, DATEDIFF, DATE_ADD, DATE_SUB } = std;
+  const read = (name, v, answer) =>
+    v === undefined ? undefined : absent(v) ? null : answer(date(name.toLowerCase(), v));
+  const parts = {
+    YEAR: (d) => d.getUTCFullYear(),
+    MONTH: (d) => d.getUTCMonth() + 1,
+    DAY: (d) => d.getUTCDate(),
+    DAYOFMONTH: (d) => d.getUTCDate(),
+    DAYOFWEEK: (d) => d.getUTCDay(),
+    WEEKDAY: (d) => d.getUTCDay(),
+    HOUR: (d) => d.getUTCHours(),
+    MINUTE: (d) => d.getUTCMinutes(),
+    SECOND: (d) => d.getUTCSeconds(),
+    DATE: (d) => d,
+  };
+  for (const [name, part] of Object.entries(parts)) std[name] = (v) => read(name, v, part);
+  std.NOW = std.GETDATE = std.CURRENT_TIMESTAMP = () => new Date().toISOString().slice(0, -1).replace("T", " ");
+  std.CURDATE = std.CURRENT_DATE = () => new Date().toISOString().slice(0, 10);
+  std.DATE_ADD = std.ADDDATE = (v, ms) => read("date_add", v, (d) => DATE_ADD(d, ms));
+  std.DATE_SUB = std.SUBDATE = (v, ms) => read("date_sub", v, (d) => DATE_SUB(d, ms));
+  std.DATEADD = (period, n, v) =>
+    read("dateadd", v, (d) => {
+      const u = period.toLowerCase();
+      return ["year", "quarter", "month"].includes(u) ? shift(u, n, d) : DATEADD(u, n, d);
+    });
+  std.DATEDIFF = (period, a, b) =>
+    read("datediff", a, (from) => read("datediff", b, (to) => DATEDIFF(period, from, to)));
+  std.CONVERT = (v, to) => {
+    const type = to.dbtypeid?.toUpperCase();
+    if (!["DATE", "DATETIME", "DATETIME2"].includes(type)) return CONVERT(v, to);
+    return read("cast", v, (d) => {
+      const text = d.toISOString().slice(0, -1).replace("T", " ").replaceAll("-", ".");
+      return type === "DATE" ? text.slice(2, 10) : text;
+    });
+  };
   fn.date_trunc = (u, ts) => truncate(unit("date_trunc", u), date("date_trunc", ts)).toISOString();
   fn.date_add = (u, n, ts) => {
     if (typeof n !== "number")
@@ -4695,12 +4743,12 @@ export const register = (alasql) => {
 
   // JSON.
   fn.json_extract = (value, path) => {
-    const p = str("json_extract", 2, path);
+    const p = str("json_extract", 2, path), { arrow } = alasql.utils;
     let cur = typeof value === "string" ? JSON.parse(value) : value;
     for (const key of p.replace(/^\$\.?/, "").split(".").filter(Boolean)) {
       if (cur === null || cur === undefined) return null;
       const idx = key.match(/^(.*)\[(\d+)\]$/);
-      cur = idx ? cur[idx[1] || 0]?.[Number(idx[2])] : cur[key];
+      cur = idx ? arrow(arrow(cur, idx[1] || 0), Number(idx[2])) : arrow(cur, key);
     }
     return cur ?? null;
   };

@@ -317,7 +317,10 @@ Deno.test("every bundled example runs, in both engines, with the same answer", (
   // The prefixes that sit inside another state's block.
   const stateOf = (zip: string) =>
     first.loaded["table:zip-ranges"].filter((r) => r.zip_low! <= zip && zip <= r.zip_high!).map((r) => r.state);
-  assertEquals(["201", "733", "055", "885", "008", "009"].map(stateOf).flat(), ["VA", "TX", "MA", "TX", "VI", "PR"]);
+  assertEquals(
+    ["201", "733", "055", "885", "008", "009", "398"].map(stateOf).flat(),
+    ["VA", "TX", "MA", "TX", "VI", "PR", "GA"],
+  );
   const states = first.loaded["query:state-crosswalk"].map((row) => row.code);
   assertEquals(states.length, new Set(states).size, "query:state-crosswalk answers one row per state");
 });
@@ -1026,6 +1029,75 @@ Deno.test("an unpivot names its two new columns the way it names the wide ones",
   assert(rewriteUnpivot(wide("[n] for [q] in (q1, q2)"), columnsOf).includes("'q1' as [q]"));
 });
 
+Deno.test("a query reads the same dates whatever zone its host is in, in both engines", async () => {
+  // The zone belongs to the process, and other test files run in this one, so a child changes it.
+  const child = `
+    import server from "alasql";
+    import page from "./src/alasql.mjs";
+    import { planQuery, register } from "./src/sql.mjs";
+    const out = [];
+    for (const engine of [server, page]) register(engine);
+    for (const zone of ["UTC", "America/New_York", "Europe/Berlin"]) {
+      Deno.env.set("TZ", zone);
+      for (const engine of [server, page]) {
+        const ask = (sql) => engine(planQuery(sql, [], {}, {}).sql)[0];
+        const hour = ask("select now() as n, getdate() as g, current_timestamp as c, curdate() as d, current_date as e");
+        out.push([
+          zone,
+          new Date(2026, 0, 1).getTimezoneOffset(),
+          ...JSON.parse(Deno.args[0]).map((sql) => ask(sql).v),
+          ...[hour.n, hour.g, hour.c].map((v) => Math.abs(Date.parse(v.replace(" ", "T") + "Z") - Date.now()) < 60000),
+          ...[hour.d, hour.e].map((v) => Date.now() - Date.parse(v) < 86460000 && Date.now() >= Date.parse(v)),
+        ]);
+      }
+    }
+    console.log(JSON.stringify(out));`;
+  const wants: [string, unknown][] = [
+    ["date_trunc('day', '2026-08-16 00:30:00')", "2026-08-16T00:00:00.000Z"],
+    ["date_trunc('day', '2026-08-16T23:30:00.5')", "2026-08-16T00:00:00.000Z"],
+    // An offset keeps its instant, and so does a zone's name.
+    ["date_trunc('hour', '2026-08-16T00:30:00+05:00')", "2026-08-15T19:00:00.000Z"],
+    ["date_trunc('hour', '2026-08-16 00:30:00-0500')", "2026-08-16T05:00:00.000Z"],
+    ["date_trunc('hour', 'Sun, 16 Aug 2026 10:00:00 GMT')", "2026-08-16T10:00:00.000Z"],
+    ["date_trunc('hour', '2026-08-16 10:00:00 EST')", "2026-08-16T15:00:00.000Z"],
+    ["date_trunc('hour', '1/2/2026 10:00 PM')", "2026-01-02T22:00:00.000Z"],
+    ["fiscal_year('2026-10-01T00:00:00', 10)", 2027],
+    ["year('2026-01-01')", 2026],
+    ["year('1/1/2026')", 2026],
+    ["month('2026-01-01T00:00:00Z')", 1],
+    ["day('2026-01-01')", 1],
+    ["dayofmonth('2026-01-01 23:30')", 1],
+    ["dayofweek('2026-01-01')", 4],
+    ["weekday('2026-01-01')", 4],
+    ["hour('2026-08-16T00:30:00+05:00')", 19],
+    ["minute('2026-08-16T00:30:00+05:45')", 45],
+    ["second('2026-08-16 00:30:07')", 7],
+    ["year(null)", null],
+    ["date('2026-01-01 00:30:00')", "2026-01-01T00:30:00.000Z"],
+    ["date('20260102')", "2026-01-02T00:00:00.000Z"],
+    ["DATE_ADD('2026-01-01 00:30:00', 1000)", "2026-01-01T00:30:01.000Z"],
+    ["subdate('2026-01-01 00:30:00', 1000)", "2026-01-01T00:29:59.000Z"],
+    ["dateadd(month, 1, '2026-03-01 00:30:00')", "2026-04-01T00:30:00.000Z"],
+    ["dateadd(day, 1, '2026-03-01 00:30:00')", "2026-03-02T00:30:00.000Z"],
+    ["datediff(hour, '2026-01-01', '2026-01-01 05:00:00')", 5],
+    ["cast('2026-01-01' as date)", "26.01.01"],
+    ["cast('2026-01-01' as datetime)", "2026.01.01 00:00:00.000"],
+    ["hour(cast('2026-01-01 07:00:00' as datetime))", 7],
+    // The guard dates a series() the way the engine does: 0 days here, and the engine answers none.
+    ["(select count(*) from series('2026-01-02 00:30:00', '2026-01-02T00:00:00Z'))", 0],
+  ];
+  const run = await new Deno.Command(Deno.execPath(), {
+    args: ["eval", "--cached-only", child, JSON.stringify(wants.map(([sql]) => `select ${sql} as v`))],
+  }).output();
+  assert(run.success, new TextDecoder().decode(run.stderr));
+  const rows = JSON.parse(new TextDecoder().decode(run.stdout)) as unknown[][];
+  assertEquals(rows.map((row) => row[1]), [0, 0, 300, 300, -60, -60], "each zone took effect");
+  for (const [zone, , ...got] of rows) {
+    const named = got.map((v, i) => [wants[i]?.[0] ?? `clock ${i - wants.length}`, v]);
+    assertEquals(named, [...wants, ...[0, 1, 2, 3, 4].map((i) => [`clock ${i}`, true])], String(zone));
+  }
+});
+
 Deno.test("the page engine still needs min_text(), and still has the UDFs", () => {
   // The upstream bug min_text()/max_text() exist to work around: raw alasql
   // drops a text min() rather than erroring, so checkResultColumns has to catch
@@ -1061,6 +1133,16 @@ Deno.test("the page engine still needs min_text(), and still has the UDFs", () =
       lo: "a",
       hi: "c",
     }, `${name}: src/sql.mjs should be registered on this engine`);
+    // json_extract reads what the JSON holds, never what JavaScript puts on every value.
+    assertEquals(
+      engine(
+        `select json_extract('{"a":1}', 'constructor.name') a, json_extract('[1]', 'map') b,
+                json_extract('{"a":1}', 'valueOf[0]') c, json_extract('{"xs":[10,{"y":20}]}', '$.xs[1].y') d,
+                json_extract('{"a":{"constructor":3}}', 'a.constructor') e`,
+      ).data,
+      [{ a: null, b: null, c: null, d: 20, e: 3 }],
+      name,
+    );
     // A month, a quarter or a year later is the same day, or the last one the month has.
     const later = engine(
       `select date_add('month', 1, '2026-01-31T09:30:00Z') m, date_add('month', -1, '2024-03-31') b,

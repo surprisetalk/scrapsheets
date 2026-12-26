@@ -235,12 +235,11 @@ export const PORTALS = [
       };
     },
     tick: (s) => {
-      s.targetAge++;
-      if (s.targetAge > 150) {
+      if (++s.targetAge > 150 || s.monkeys.some((m) => m.match === 1)) {
         s.target = s.targets[Math.floor(Math.random() * s.targets.length)];
         s.targetAge = 0;
+        for (const m of s.monkeys) m.best = 0;
       }
-      let solved = false;
       for (const m of s.monkeys) {
         m.attempt = Array.from(
           { length: s.target.length },
@@ -252,12 +251,6 @@ export const PORTALS = [
         m.match = hits / s.target.length;
         m.attempts++;
         if (m.match > m.best) m.best = m.match;
-        if (m.match === 1) solved = true;
-      }
-      if (solved) {
-        s.target = s.targets[Math.floor(Math.random() * s.targets.length)];
-        s.targetAge = 0;
-        for (const m of s.monkeys) m.best = 0;
       }
       return {
         cols: [
