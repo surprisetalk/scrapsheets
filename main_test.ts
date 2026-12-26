@@ -634,6 +634,7 @@ Deno.test(async function allTests(t) {
       const [refusal] = thief.peer.replies;
       assertEquals(refusal?.type, "error");
       assertStringIncludes(String(refusal.message), "peer id");
+      assertEquals(refusal.taken, "victim", "and names the id, which is how the page knows to take a new one");
       const list = await rawJoin(wsUrl(evilJwt), ["victim"] as unknown as string);
       assertEquals(list.joined, false, "and so is a list that spells the same key");
       await barrier(victim);
@@ -3745,6 +3746,11 @@ Deno.test(async function allTests(t) {
           "a case",
         ],
         [`select case a.eur when b.gbp then 1 else 0 end as v from @${eur} a, @${gbp} b`, "a case"],
+        // The arrow of a JSON field is no comparison, so the brackets around it are still a sum.
+        [`select a.eur from @${eur} a, @${gbp} b where a.eur > (b.gbp + b.o->fee)`, "the where clause"],
+        [`select a.eur from @${eur} a, @${gbp} b where a.eur > (b.o->a->fee + b.gbp)`, "the where clause"],
+        [`select a.eur from @${eur} a, @${gbp} b where a.eur between (b.gbp + b.o->fee) and 5`, "the where clause"],
+        ["select a.eur from @" + eur + " a, @" + gbp + " b where a.eur > (b.gbp + b.`not`)", "the where clause"],
         // A bracketed condition has no currency of its own, and its own two sides still do.
         [`select a.eur from @${eur} a, @${gbp} b where (a.eur > b.gbp) = true`, "the where clause"],
         [`select a.eur from @${eur} a, @${gbp} b where ((a.eur between 1 and b.gbp)) = true`, "the where clause"],
@@ -3773,6 +3779,7 @@ Deno.test(async function allTests(t) {
         `select a.eur from @${eur} a, @${gbp} b where a.eur > (b.gbp * 2 - 1) and 'x' in ('b.gbp - a.eur', 'y')`,
         `select a.eur from @${eur} a, @${gbp} b where (a.eur - 1 > 0 and 0 < 1 + b.gbp) = true`,
         `select a.eur from @${eur} a, @${gbp} b where ((a.eur - 1 > 0)) = (b.gbp - 1 > 0)`,
+        `select a.eur from @${eur} a, @${gbp} b where a.eur > 1 or a.eur > b.o->gbp`,
       ]
     ) {
       const ok = await ask(jwt, code);
@@ -4013,7 +4020,7 @@ Deno.test(async function allTests(t) {
         });
         assertEquals(counted.n, NET_KEEP, "a query over a log reads every row and not its first page");
         // A query is refused by the bytes of every log it reads, a query sheet's logs included, before it loads them.
-        const heavy = [];
+        const heavy: string[] = [];
         for (const _ of [0, 1]) {
           const { documentId } = automerge.create<Sheet>({ type: "net-hook", data: [] });
           await put(jwt, `/library/net-hook:${documentId}`, {});
@@ -4038,6 +4045,58 @@ Deno.test(async function allTests(t) {
         assertEquals(over.status, 413, over.text.slice(0, 400));
         for (const part of [`${66 * BODY_CAP} bytes`, `${64 * BODY_CAP} bytes`, heavy[1]])
           assertStringIncludes(over.text, part);
+        // The log itself is held to the same bytes at every door that reads it whole.
+        await sql`
+          insert into net (sheet_id, method, body)
+          select ${heavy[0]}, 'POST', repeat('x', ${BODY_CAP}) from generate_series(1, 32)
+        `;
+        const read = (path: string) => app.request(path, { headers: { Authorization: `Bearer ${jwt}` } });
+        const mcp = async (method: string, params: unknown) => {
+          const res = await app.request(`/mcp/${heavy[0]}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+          });
+          return await res.text();
+        };
+        const tool = (args: Record<string, unknown>) =>
+          mcp("tools/call", { name: "read_sheet", arguments: { sheet_id: heavy[0], ...args } });
+        for (
+          const text of [
+            await (await read(`/export/${heavy[0]}.csv`)).text(),
+            await (await read(`/sheet/${heavy[0]}?limit=65`)).text(),
+            await (await read(`/net/${heavy[0]}?limit=1000`)).text(),
+            await mcp("resources/read", { uri: `sheet://${heavy[0]}` }),
+            await mcp("prompts/get", { name: "describe_sheet", arguments: { sheet_id: heavy[0] } }),
+            await tool({ limit: 1000 }),
+          ]
+        ) {
+          for (const part of [`${65 * BODY_CAP} bytes`, "?limit=50&offset=50", "read_sheet"])
+            assertStringIncludes(text.slice(0, 2000), part);
+        }
+        // The page it asks for is the page each door answers, and the last one is short.
+        const last = await read(`/sheet/${heavy[0]}?limit=50&offset=50`);
+        assertEquals([last.status, last.headers.get("content-range")], [200, "50-64/65"]);
+        await last.body?.cancel();
+        const sheetful = await read(`/export/${heavy[0]}.csv?limit=50&offset=50`);
+        assertEquals([sheetful.status, (await sheetful.text()).trim().split("\n").length], [200, 16]);
+        assertStringIncludes((await tool({ limit: 1, offset: 64 })).slice(-300), "65");
+        // The page is what is measured, so a long page of small rows is read out of a log over the bound.
+        await sql`
+          insert into net (sheet_id, method, body)
+          select ${heavy[0]}, 'POST', 'small' from generate_series(1, 100)
+        `;
+        const small = await read(`/sheet/${heavy[0]}?limit=100`);
+        assertEquals([small.status, small.headers.get("content-range")], [200, "0-99/165"], "a page of small rows");
+        await small.body?.cancel();
+        for (
+          const [qs, status] of [["limit=165", 413], ["limit=65&offset=x", 400], ["limit=65.5", 400], [
+            "limit=65&offset=-1",
+            400,
+          ]]
+        ) {
+          assertEquals((await read(`/sheet/${heavy[0]}?${qs}`)).status, status, String(qs));
+        }
         await sql`delete from net where sheet_id in ${sql(heavy)}`;
         // A sheet under the cap loses nothing.
         await trimNet(hookId);

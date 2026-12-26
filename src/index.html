@@ -837,6 +837,10 @@
               // inbound frame is decoded twice, which is what reading one costs.
             }
             if (frame?.type === "error" && frame.documentId) onRefused(frame);
+            // Another account holds this peer id, so the join was refused. The adapter's own retry brings the new one, and
+            // it asserts that the two agree.
+            if (frame?.type === "error" && frame.taken && frame.taken === networkAdapter.peerId)
+              repo.networkSubsystem.peerId = networkAdapter.peerId = `peer-${crypto.randomUUID()}`;
             // Only while a write is out, so the sync payload is decoded in the
             // window between a write and its answer and at no other time.
             if (frame?.type === "sync" && pending && frame.documentId === pending.doc_id) {

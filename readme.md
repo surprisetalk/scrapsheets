@@ -270,8 +270,9 @@ is `postgresql://postgres@127.0.0.1:5434/postgres`; tests need none. Deploy firs
   priced one before its Checkout Session, and a paid one is delivered past the cap. `assertRoom()` caps rows at
   `MAX_QUERY_ROWS` at import, at append and on a `write_cells` call that appends. `sendWithinQuota()` caps alert
   deliveries a day, email and url alike. One query loads at most `QUERY_LOG_BYTES_MAX` of log bodies, summed over its
-  logs and those of its query sheets, and is refused with a 413 before they load. A refusal that changed what an account
-  keeps or sends says "quota".
+  logs and those of its query sheets, and is refused with a 413 before they load. A direct read, an export and an MCP
+  read are held to the same bound over the rows of the page they ask for; `?limit=50&offset=50`, or the same arguments
+  of `read_sheet`, pages a log. A refusal that changed what an account keeps or sends says "quota".
 - **One definition each:** `POLL_OK`, `ALERT_OK`, `RUN_OF`, `RUN_OK`, `pauseSwitch`. `GET /status` and
   `library:freshness` read them. A `null` from `pauseSwitch` is "unknown" in freshness and "running" in status.
 - **Secrets never reach a document.** A net-http header says `{{secret:name}}`, resolved at fetch time into a separate
@@ -344,18 +345,19 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   "owner" through `pendingSync` while a claim fetches its document. A 404 keeps the grant for its 30 seconds, so the
   document can still arrive for the page's retry; any other refusal clears it, and a claim that lands clears every
   account's grant on the document, so a downgrade reaches a minted key at once. One socket is one peer: frames under any
-  id but the one it joined with are dropped, and a join under the id of another account's open socket is refused. A
-  document some sheet holds is refused before the grant, whatever type the claim names. Before `syncRole`, every frame
-  that names a document spends one token from a per-connection bucket (`FRAME_RATE` a second, `FRAME_BURST` deep, far
-  above a real client's open) and one from `accountFrames`, shared by a signed-in account's connections
-  (`ACCOUNT_FRAME_RATE`, `ACCOUNT_FRAME_BURST`, keyed by `usr_id`, bounded by `bound()`, swept with the rate-limit
-  buckets; a signed-out socket has only its own bucket, since readers behind one address must not close together), and
-  an `ephemeral` frame also spends one from its own (`EPHEMERAL_RATE`, `EPHEMERAL_BURST`) and is refused past
-  `EPHEMERAL_BYTES_MAX` bytes. Past either frame bound the socket gets one `error` frame and closes, because a dropped
-  sync frame wedges the protocol and a reconnect starts fresh. An ephemeral frame over its bound is dropped, with at
-  most one `error` frame per `NOTICE_MS`, and the socket stays open. A document id past `DOCUMENT_ID_MAX` has no role
-  and is never cached; one that is not text gets an `error` frame and is dropped before the bucket, since a throw inside
-  the queue silences the connection. `syncRole` evicts its oldest cache entry through `bound()`.
+  id but the one it joined with are dropped, and a join under the id of another account's open socket is refused with
+  that id in `taken`, on which the page takes a new one. A document some sheet holds is refused before the grant,
+  whatever type the claim names. Before `syncRole`, every frame that names a document spends one token from a
+  per-connection bucket (`FRAME_RATE` a second, `FRAME_BURST` deep, far above a real client's open) and one from
+  `accountFrames`, shared by a signed-in account's connections (`ACCOUNT_FRAME_RATE`, `ACCOUNT_FRAME_BURST`, keyed by
+  `usr_id`, bounded by `bound()`, swept with the rate-limit buckets; a signed-out socket has only its own bucket, since
+  readers behind one address must not close together), and an `ephemeral` frame also spends one from its own
+  (`EPHEMERAL_RATE`, `EPHEMERAL_BURST`) and is refused past `EPHEMERAL_BYTES_MAX` bytes. Past either frame bound the
+  socket gets one `error` frame and closes, because a dropped sync frame wedges the protocol and a reconnect starts
+  fresh. An ephemeral frame over its bound is dropped, with at most one `error` frame per `NOTICE_MS`, and the socket
+  stays open. A document id past `DOCUMENT_ID_MAX` has no role and is never cached; one that is not text gets an `error`
+  frame and is dropped before the bucket, since a throw inside the queue silences the connection. `syncRole` evicts its
+  oldest cache entry through `bound()`.
 - Presence stamp: every `ephemeral` frame that survives the buckets goes through `stampPresence`. The connection reads
   `peerIdentity(auth.usr_id)` once at upgrade: `usr.name` cut to `PEER_NAME_MAX`, else "someone"; no `usr_id` (signed
   out, or a share-link token) is "guest". In a `__presence` message the server sets `state.name` (and `state.colour`, a
@@ -705,8 +707,14 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   in `PARTS`, with no quote, backslash or line break in a name. AlaSQL's file, URL and table readers are deleted, its
   statement cache is off, its variables are cleared before each parse but for `params`, `->` and `json_extract()` read
   own fields only, and a method call, an `into`, a `with` and a second statement are refused. A new kind of expression
-  needs a name in `PARTS` and a hostile case in "a query is one select of data". `checkParts()` also puts an aggregate's
-  call in brackets, after it queues the call to be read: AlaSQL would otherwise test the call's argument for a blank.
+  needs a name in `PARTS` and a hostile case in "a query is one select of data". `checkParts()` also sends `min`, `max`,
+  `sum`, `total`, `avg` and `count` to `alasql.aggr`, in place of AlaSQL's inline ones, except in a pivot.
+- Blanks: an aggregate skips a null, a missing value, an empty text and a NaN, and keeps a 0. One loop in `register()`
+  wraps every `alasql.aggr` entry in that rule. A group with no value answers null, and 0 for `count` and `total`.
+  `array()`, `first()` and `last()` keep blanks. AlaSQL's scalars and casts answer a blank for a blank, where its own
+  answered 0. One of our functions refuses a blank by name, but inside an aggregate that row is skipped. Undefined is no
+  blank to them: it is a misspelt column, a left join with no match or a missing `->` field, and stays refused.
+  `toRecords()` gives null for an absent cell of a column the sheet has.
 - Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; the
   arms of the statement's own `union all` add, and any other set operator multiplies; `range()` is refused; a `series()`
   counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its synonyms, one

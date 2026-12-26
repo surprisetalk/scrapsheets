@@ -775,21 +775,30 @@ const sheet = async (
         // built on it, silently, while freshness alone knew why.
         ...(type === "net-http" && path_.length ? [POLL_OK()] : []),
       ];
-      // NOTE: A query is refused by the bytes of the logs it reads, measured before they load. Alternative: cap the rows of each log. A query would then answer a total over a silent slice.
-      if (path_.length) {
+      // NOTE: A read is refused by the bytes of the logs it reads, measured before they load. Alternative: cap the rows of each log. A query would then answer a total over a silent slice, and an export would be a file with rows missing.
+      // Without an order the heap decides, so paging a log repeats and skips rows.
+      const order = sql`order by n.created_at desc, n.net_id desc`;
+      const rows = pageNumber("limit", limit);
+      // A shorter page cannot pass the bound, whatever its rows hold.
+      if (path_.length || rows > QUERY_LOG_BYTES_MAX / BODY_CAP) {
         const [{ bytes }] = await sql`
-          select coalesce(sum(octet_length(n.body)), 0)::float8 as bytes
-          from sheet_usr su inner join net n using (sheet_id)
-          where ${where.reduce((all, one) => sql`${all} and ${one}`)}
+          select coalesce(sum(octet_length(body)), 0)::float8 as bytes from (
+            select n.body from sheet_usr su inner join net n using (sheet_id)
+            where ${where.reduce((all, one) => sql`${all} and ${one}`)}
+            ${order} limit ${rows} offset ${pageNumber("offset", offset)}
+          ) page
         `;
         logs.bytes += bytes;
         if (logs.bytes > QUERY_LOG_BYTES_MAX) {
-          bad(413, `This query reads more log text than one run is allowed.`, {
-            Expected: `at most ${QUERY_LOG_BYTES_MAX} bytes across every log in one query`,
+          bad(413, `This read loads more log text than one run is allowed.`, {
+            Expected: `at most ${QUERY_LOG_BYTES_MAX} bytes across every log in one read`,
             Received: `${logs.bytes} bytes, the last ${bytes} of them from @${sheet_id}`,
-            Source: "the bodies of the logs this query reads, those of its query sheets included",
-            Fix: "keep fewer or smaller runs: set the feed's mode to replace, point it at a smaller answer, " +
-              "or query a smaller feed",
+            Source: "the bodies of the log rows this read asks for, those of its query sheets included",
+            Fix: path_.length
+              ? "keep fewer or smaller runs: set the feed's mode to replace, point it at a smaller answer, " +
+                "or query a smaller feed"
+              : `ask for a shorter page: ?limit=50&offset=50 on GET /sheet/${sheet_id} or GET /export/${sheet_id}.csv, ` +
+                "or the limit and offset of the read_sheet tool over MCP",
           });
         }
       }
@@ -807,8 +816,7 @@ const sheet = async (
                            n.req_headers::text, n.query_params::text, n.meta::text`,
         from: sql`from sheet_usr su inner join net n using (sheet_id)`,
         where,
-        // Without an order the heap decides, so paging a log repeats and skips rows.
-        order: sql`order by n.created_at desc, n.net_id desc`,
+        order,
         limit,
         offset,
       });
@@ -1261,14 +1269,30 @@ const pgType = (oid: number): Type =>
     ? "json" // json, jsonb
     : "text";
 
+// Straight off the query string, so a limit of "abc" or an offset of -1
+// reached Postgres as bigint text and came back as an unexplained 500 from
+// every paged route at once.
+const pageNumber = (name: "limit" | "offset", value: string = name === "limit" ? "50" : "0"): number => {
+  const n = value.trim() === "" ? NaN : Number(value);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    bad(400, `That ${name} is not a page.`, {
+      Received: show(value),
+      Expected: "a whole number, zero or more",
+      Source: `the ${name} query parameter`,
+      Fix: `send ?${name}=${name === "limit" ? "50" : "0"}`,
+    });
+  }
+  return n;
+};
+
 const cselect = async ({
   cols,
   select,
   from,
   where,
   order,
-  limit = "50",
-  offset = "0",
+  limit,
+  offset,
 }: {
   cols: Col[] | null;
   select: SqlFragment;
@@ -1278,23 +1302,8 @@ const cselect = async ({
   limit: string;
   offset: string;
 }): Promise<Page> => {
-  // Straight off the query string, so a limit of "abc" or an offset of -1
-  // reached Postgres as bigint text and came back as an unexplained 500 from
-  // every paged route at once.
-  const count_ = (name: string, value: string): number => {
-    const n = value.trim() === "" ? NaN : Number(value);
-    if (!Number.isSafeInteger(n) || n < 0) {
-      bad(400, `That ${name} is not a page.`, {
-        Received: show(value),
-        Expected: "a whole number, zero or more",
-        Source: `the ${name} query parameter`,
-        Fix: `send ?${name}=${name === "limit" ? "50" : "0"}`,
-      });
-    }
-    return n;
-  };
-  const limit_ = count_("limit", limit);
-  const offset_ = count_("offset", offset);
+  const limit_ = pageNumber("limit", limit);
+  const offset_ = pageNumber("offset", offset);
   const where_ = where.filter((x) => x).length
     ? sql`where true ${where.filter((x) => x).map((x: SqlFragment) => sql`and ${x}`)}`
     : sql``;
@@ -1783,9 +1792,9 @@ app.get(
       shim.emit("close");
       shim = undefined;
     };
-    const refuse = (message: string) => {
+    const refuse = (message: string, why: { taken?: string } = {}) => {
       console.error(`/library/sync (usr ${auth.usr_id}): ${message}`);
-      shim?.send(AM.cbor.encode({ type: "error", senderId: SERVER_PEER_ID, message }));
+      shim?.send(AM.cbor.encode({ type: "error", senderId: SERVER_PEER_ID, message, ...why }));
       shim?.close();
     };
     return {
@@ -1829,7 +1838,10 @@ app.get(
             const peerId = msg.senderId as AM.PeerId;
             const holder = peerUserMap.get(peerId)?.auth;
             if (holder && (holder.usr_id !== auth.usr_id || holder.share !== auth.share)) {
-              refuse(`Another account is connected under this peer id. Reconnect under a new random peer id.`);
+              // The page takes a new id when `taken` is its own.
+              refuse(`Another account is connected under this peer id. Reconnect under a new random peer id.`, {
+                taken: peerId,
+              });
               return;
             }
             joined = peerId;

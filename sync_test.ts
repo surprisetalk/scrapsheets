@@ -7,7 +7,7 @@
 // column verbs that rewrite a sheet in place, the query editor's column
 // completion, and `src/sw.js` run over a hand-made `self`, `caches` and `fetch`,
 // which is the only way to take the network away from a service worker.
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertNotEquals, assertRejects } from "@std/assert";
 import { Presence } from "@automerge/automerge-repo";
 import { API_BASE } from "./src/page.mjs";
 import { boot, dir, until } from "./page_harness.ts";
@@ -830,6 +830,17 @@ Deno.test({
     await page.type_(page.all("#new-cell")[0], "once");
     assertEquals(sent, 1, "one change is delivered to the page once");
 
+    // Another account holds the page's peer id, so its join is refused: it takes a new id.
+    const [first] = page.peerIds();
+    for (const other of [{}, { targetId: first }, { documentId: id.split(":")[1] }, { taken: "somebody-else" }]) {
+      await page.hear({ type: "error", message: "Sync frames are limited to 100 a second.", ...other });
+      assertEquals(page.peerIds(), [first, first], `no refusal of a join: ${JSON.stringify(other)}`);
+    }
+    await page.hear({ type: "error", message: "Another account is connected under this peer id.", taken: first });
+    const [fresh, stamped] = page.peerIds();
+    assertNotEquals(fresh, first, "the next join is under a new peer id");
+    assertEquals(stamped, fresh, "and the repo sends under the id the socket joined");
+
     // Two real repos on one wire: the page's presence reaches a second repo, and
     // that repo's reaches the page. Each sees one peer, and a goodbye empties it.
     const seen: { id: string; data: { colour: string }[] }[] = [];
@@ -850,6 +861,7 @@ Deno.test({
       "the second repo to hear the page's colour",
       () => Object.keys(there.getPeerStates().value).length === 1,
     );
+    assertEquals(Object.keys(there.getPeerStates().value), [fresh], "presence goes out under the new peer id");
     there.stop();
     await until(page.settle, "the page to hear the goodbye", () => seen.at(-1)?.data.length === 0);
 

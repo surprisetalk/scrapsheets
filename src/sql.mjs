@@ -1540,8 +1540,7 @@ export const checkResultColumns = (cols, rows, known = [], code = "") => {
     if (extremes.has(columnid) || /^(min|max)\s*\(/i.test(columnid)) {
       throw new Error(explain(`min() and max() cannot compare the text in "${columnid}".`, {
         Received: `"${columnid}" is empty in all ${rows.length} rows`,
-        Cause:
-          "AlaSQL computes min() and max() over numbers and dates only, and drops a text value. rewriteExtremes() " +
+        Cause: "min() and max() compare numbers and dates only, and drop a text value. rewriteExtremes() " +
           "aims the call at min_text()/max_text() when the argument is a bare column the loaded sheets type as text, " +
           "and this one is not: an expression, a name nothing loaded holds, or a name typed two ways",
         Fix: `use min_text() or max_text(), which compare as text`,
@@ -2618,7 +2617,9 @@ const CONDITION = /[<>=]|\b(?:and|or|not|like|in|between|is)\b/gi;
 // condition is read again from inside, and an `in (a, b)` list is one term per item. A term that is a bracketed
 // condition answers true or false, which has no currency, so it is groups of its own. A `case` answers one of its
 // values, whatever its whens compare, so it is no condition.
-const clauseGroups = (text, hops = 0) => {
+const clauseGroups = (written, hops = 0) => {
+  // The arrow of a JSON field is neither a minus nor a comparison, and a name in backticks is the same name in brackets.
+  const text = written.replaceAll("->", "  ").replace(/`([^`]*)`/g, "[$1]");
   if (hops > SELECT_DEPTH) {
     throw new Error(explain(`This condition nests brackets deeper than ${SELECT_DEPTH}.`, {
       Received: `${hops} levels in "${text.slice(0, 40)}"`,
@@ -2866,9 +2867,8 @@ export const rewriteUnpivot = (code, columnsOf) => {
 /** `min(x)` and `max(x)` over a text column, pointed at the two aggregates that
  * can answer them.
  *
- * AlaSQL compiles min() and max() inline, restricted to numbers, bigints and
- * dates, and turns a text value into undefined -- and the compiler never
- * consults alasql.aggr for those two names, so a UDF cannot replace them.
+ * min() and max() compare numbers, bigints and dates, and turn a text value into
+ * undefined, because a column of numbers held as text would sort "10" before "9".
  * min_text()/max_text() are ours and compare as text; this pass aims the call at
  * them whenever the argument is a column the loaded sheets type as text.
  *
@@ -3286,7 +3286,7 @@ export const kmeansSql = ({ source, key, columns, k }) => {
 
 /** A sheet's rows keyed by column name, which is the shape a query reads. */
 export const toRecords = ([cols, ...rows]) =>
-  rows.map((row) => Object.fromEntries(Object.values(cols).map((c) => [c.name, row[c.key]])));
+  rows.map((row) => Object.fromEntries(Object.values(cols).map((c) => [c.name, row[c.key] ?? null])));
 
 /** Load every sheet a query names, in the order it names them.
  *
@@ -3377,7 +3377,7 @@ const PARTS = [
 const SELECTORS = ["PROP", "CHILD", "AS", "RETURN"];
 const walksOnly = ({ selectors = [] }) =>
   selectors.every(({ srchid, args }) => SELECTORS.includes(srchid) && !(srchid === "AS" && args[0] === "params"));
-const checkParts = (ast, kinds, UniOp) => {
+const checkParts = (ast, kinds) => {
   const refuse = (what, fix) => {
     throw new Error(explain(`A query cannot hold ${what}.`, {
       Expected: "one select or search statement, made of names, literals, operators and functions",
@@ -3393,8 +3393,8 @@ const checkParts = (ast, kinds, UniOp) => {
     );
   }
   // A stack and not recursion: the text decides how deep this goes.
-  for (const left = [["", statements[0]]]; left.length;) {
-    const [key, node] = left.pop();
+  for (const left = [["", statements[0], false]]; left.length;) {
+    const [key, node, folded] = left.pop();
     if (typeof node === "string") {
       // The engine escapes a text value and pastes a name.
       if (/[\\'`\r\n\u2028\u2029]/.test(node) || node === "__proto__" || (node.includes('"') && !NAMES.includes(key))) {
@@ -3408,7 +3408,7 @@ const checkParts = (ast, kinds, UniOp) => {
     if (typeof node === "function") refuse("a function", "call a function by its name");
     if (node === null || typeof node !== "object") continue;
     if (Array.isArray(node)) {
-      for (const item of node) left.push([key, item]);
+      for (const item of node) left.push([key, item, folded]);
       continue;
     }
     const kind = kinds.get(node.constructor);
@@ -3427,19 +3427,24 @@ const checkParts = (ast, kinds, UniOp) => {
     // The engine reads `order by 'x'` as the column x.
     if (key === "order" && kinds.get(node.expression?.constructor) === "StringValue")
       left.push(["columnid", node.expression.value]);
+    // REDUCE is AlaSQL's route to alasql.aggr. A pivot reads its aggregate by name, and a window has its own.
+    if (
+      kind === "AggrValue" && FOLDS.includes(node.aggregatorid) && !node.over && key !== "expr" &&
+      node.expression.columnid !== "*"
+    ) {
+      Object.assign(node, { aggregatorid: "REDUCE", funcid: node.aggregatorid });
+    }
+    if (kind === "FuncValue") node.folded = folded;
+    const folds = folded || (kind === "AggrValue" && node.aggregatorid === "REDUCE");
     for (const [name, value] of Object.entries(node)) {
       if (kind === "StringValue" && name === "value") continue;
-      left.push(["", name], [name, value]);
-    }
-    // AlaSQL's sum(), min() and max() of a call test the call's first argument for a blank, not its answer. In brackets
-    // the answer is tested, and the column keeps its name.
-    if (kind === "AggrValue" && kinds.get(node.expression?.constructor) === "FuncValue") {
-      const right = node.expression;
-      node.expression = Object.defineProperty(new UniOp({ right }), "toString", { value: () => right.toString() });
+      left.push(["", name], [name, value, folds]);
     }
   }
 };
 const NAMES = ["as", "columnid"];
+// NOTE: These six are ours, in register(). Alternative: AlaSQL's own, compiled inline. They lose a 0 that follows a blank first row, count a '' as a value, and read a call's argument for its answer.
+const FOLDS = ["MIN", "MAX", "SUM", "TOTAL", "AVG", "COUNT"];
 
 const confine = (alasql) => {
   const { yy } = alasql.parser, { parse } = alasql, { toJS } = yy.Op.prototype;
@@ -3449,7 +3454,7 @@ const confine = (alasql) => {
     for (const name of Object.keys(alasql.vars)) if (name !== "params") delete alasql.vars[name];
     alasql.sets = [];
     const ast = parse(sql);
-    checkParts(ast, kinds, yy.UniOp);
+    checkParts(ast, kinds);
     return ast;
   };
   // scanRefs blanks every comment, and AlaSQL's own pass for it reads one inside a quoted name.
@@ -3483,6 +3488,40 @@ const confine = (alasql) => {
     const js = (part) => typeof part === "object" ? part.toJS(...at) : JSON.stringify(part);
     return `alasql.utils.arrow(${js(this.left)},${js(this.right)})`;
   };
+  // A sign makes a 0 of a blank.
+  const sign = yy.UniOp.prototype.toJS;
+  yy.UniOp.prototype.toJS = function (...at) {
+    if (this.op !== "-" && this.op !== "+") return sign.apply(this, at);
+    return `(y=(${this.right.toJS(...at)}),y===undefined?y:y===null||y===""?null:${this.op}y)`;
+  };
+  // Our own functions refuse a blank by name. Inside an aggregate that row has no value, so it is skipped.
+  const call = yy.FuncValue.prototype.toJS;
+  alasql.utils.skipping = (run, args) => {
+    try {
+      return run(...args);
+    } catch (e) {
+      // Undefined is a column nobody has, so that refusal stands.
+      if (!args.includes(undefined) && args.some(absent)) return null;
+      throw e;
+    }
+  };
+  yy.FuncValue.prototype.toJS = function (...at) {
+    if (!this.folded || !alasql.fn[this.funcid]) return call.apply(this, at);
+    const args = (this.args ?? []).map((arg) => arg.toJS(...at));
+    return `alasql.utils.skipping(alasql.fn[${JSON.stringify(this.funcid)}],[${args.join(",")}])`;
+  };
+  // AlaSQL lists an aggregate once for each grouping set of a rollup, and would finish it as often. It also looks for the
+  // aggregate under its escaped name, and never finishes one whose argument holds a quote.
+  const { compileGroup } = yy.Select.prototype, escaped = { n: "\n", r: "\r" };
+  yy.Select.prototype.compileGroup = function (query) {
+    const run = compileGroup.call(this, query);
+    query.aggrKeys = [...new Set(query.aggrKeys)].map(({ funcid, args, nick }) => ({
+      funcid,
+      args,
+      nick: nick.replace(/\\(?:u(....)|(.))/g, (_, hex, c) => hex ? String.fromCharCode(`0x${hex}`) : escaped[c] ?? c),
+    }));
+    return run;
+  };
   // Every source and target that is a file, a URL or a table, and the one function that writes to its argument.
   for (const bag of [alasql.from, alasql.into]) for (const name of Object.keys(bag)) delete bag[name];
   delete alasql.stdfn.EXTEND;
@@ -3494,36 +3533,91 @@ const confine = (alasql) => {
 
 export const register = (alasql) => {
   confine(alasql);
-  const fn = alasql.fn, aggr = alasql.aggr;
+  const fn = alasql.fn, aggr = alasql.aggr, std = alasql.stdfn;
+
+  // AlaSQL's own answer 0, 1 or the word null for a blank, or crash on it. A 0 for a blank is a wrong minimum.
+  const none = (v) => v === undefined ? undefined : null;
+  const missing = (v) => v === null || v === undefined;
+  const known = (blank, functions) => {
+    for (const [name, run] of Object.entries(functions)) {
+      delete alasql.stdlib[name];
+      std[name] = (...args) => {
+        const at = args.findIndex(blank);
+        return at < 0 ? run(...args) : none(args[at]);
+      };
+    }
+  };
+  known(absent, {
+    ABS: Math.abs,
+    CEIL: Math.ceil,
+    CEILING: Math.ceil,
+    CHAR: String.fromCharCode,
+    EXP: (n) => Math.pow(Math.E, n),
+    FLOOR: Math.floor,
+    INTERVAL: std.INTERVAL,
+    POWER: Math.pow,
+    SQRT: Math.sqrt,
+  });
+  // To these an empty text is a value: its length is 0.
+  const lower = (s) => String(s).toLowerCase(), upper = (s) => String(s).toUpperCase(), length = (s) => s.length;
+  const part = (s, from, count) => s.substr(from - 1, count);
+  known(missing, {
+    ASCII: (s) => s === "" ? null : s.charCodeAt(0),
+    INSTR: (s, find) => s.indexOf(find) + 1,
+    LCASE: lower,
+    LEN: length,
+    LENGTH: length,
+    LOWER: lower,
+    LTRIM: (s) => s.replace(/^[ ]+/, ""),
+    MID: part,
+    REGEXP_LIKE: std.REGEXP_LIKE,
+    REPLACE: std.REPLACE,
+    RTRIM: (s) => s.replace(/[ ]+$/, ""),
+    SUBSTR: part,
+    SUBSTRING: part,
+    TRIM: (s) => s.trim(),
+    UCASE: upper,
+    UPPER: upper,
+  });
+  fn.Number = (v) => absent(v) ? none(v) : Number(v);
+  fn.String = (v) => missing(v) ? v : String(v);
 
   // AlaSQL ships these uppercase only, so `select var(x)` fails with
   // "alasql.fn.var is not a function". Alias the lowercase spellings.
   for (const name of ["VAR", "VARP", "STDEV", "STDEVP", "STDDEV", "STD", "MEDIAN", "QUART", "QUART2", "QUART3"])
     if (aggr[name]) aggr[name.toLowerCase()] = aggr[name];
 
-  // Aggregates: (value, accumulator, stage) with stage 1 init, 2 accumulate, 3 finalize.
-  const collect = (finish) => (v, acc, stage) => {
-    if (stage === 1) return v === null || v === undefined ? [] : [v];
-    if (stage === 2) return (v === null || v === undefined ? acc : (acc.push(v), acc));
-    return finish(acc);
-  };
+  // Aggregates: (value, accumulator, stage) with stage 1 init, 2 accumulate, 3 finalize. The loop below keeps every
+  // blank from them, so stage 1 is the first value and a group with no value reaches none of them.
+  const collect = (finish) => (v, acc, stage) => stage === 1 ? [v] : stage === 2 ? (acc.push(v), acc) : finish(acc);
+  const running = (first, next) => (v, acc, stage) => stage === 1 ? first(v) : stage === 2 ? next(acc, v) : acc;
 
-  // AlaSQL compiles min()/max() inline, restricted to numbers, bigints and
-  // dates, and turns a text value into undefined: `min(code)` does not return
-  // the first code, it drops the column out of the result entirely. The compiler
-  // never consults alasql.aggr for those two names, so they cannot be replaced —
-  // these compare as text, and checkResultColumns points a dropped min() here.
-  const extreme = (keep) => (v, acc, stage) => {
-    if (stage === 1) return v === null || v === undefined ? undefined : String(v);
-    if (stage === 2) {
-      if (v === null || v === undefined) return acc;
-      const val = String(v);
-      return acc === undefined || keep(val, acc) ? val : acc;
-    }
-    return acc === undefined ? null : acc;
+  // min() and max() compare numbers, bigints and dates. Text answers undefined, never null, which is how
+  // checkResultColumns knows to point at min_text() and max_text(): these compare as text.
+  const extreme = (read, better) =>
+    running(read, (acc, v) => {
+      const val = read(v);
+      return acc === undefined || (val !== undefined && better(val, acc)) ? val : acc;
+    });
+  const ordered = (v) => typeof v === "number" || typeof v === "bigint" || v instanceof Date ? v : undefined;
+  aggr.MIN = extreme(ordered, (a, b) => a < b);
+  aggr.MAX = extreme(ordered, (a, b) => a > b);
+  aggr.min_text = aggr.MIN_TEXT = extreme(String, (a, b) => a < b);
+  aggr.max_text = aggr.MAX_TEXT = extreme(String, (a, b) => a > b);
+
+  // A value that cannot be added leaves the answer undefined.
+  const numeric = (v) => typeof v === "number" || typeof v === "bigint" ? v : undefined;
+  const plus = (a, b) =>
+    a === undefined || b === undefined ? undefined : typeof a === typeof b ? a + b : BigInt(a) + BigInt(b);
+  const summing = (read) => running(read, (acc, v) => plus(acc, read(v)));
+  aggr.SUM = summing(numeric);
+  aggr.TOTAL = summing((v) => numeric(v) ?? (v instanceof Date ? 0 : Number(v) || 0));
+  aggr.COUNT = running(() => 1, (n) => n + 1);
+  aggr.AVG = (v, acc, stage) => {
+    if (stage === 3) return typeof acc.sum === "bigint" ? acc.sum / BigInt(acc.n) : acc.sum && acc.sum / acc.n;
+    const one = typeof v === "boolean" ? Number(v) : numeric(v);
+    return stage === 1 ? { sum: one, n: 1 } : { sum: plus(acc.sum, one), n: acc.n + 1 };
   };
-  aggr.min_text = aggr.MIN_TEXT = extreme((val, acc) => val < acc);
-  aggr.max_text = aggr.MAX_TEXT = extreme((val, acc) => val > acc);
 
   aggr.array_agg = aggr.ARRAY_AGG = collect((acc) => acc);
   aggr.mode = aggr.MODE = collect((acc) => {
@@ -3532,8 +3626,24 @@ export const register = (alasql) => {
     let best, top = -1;
     // Ties resolve to the first value seen, so repeated runs agree.
     for (const [v, n] of counts) if (n > top) [best, top] = [v, n];
-    return best ?? null;
+    return best;
   });
+
+  // One rule for every aggregate, AlaSQL's own included: a row with no value is skipped, and a 0 is a value.
+  // NOTE: array(), first() and last() keep their blanks. Alternative: skip them too. corr(array(x), array(y)) would then pair values of two different rows.
+  for (const [name, step] of Object.entries(aggr)) {
+    const nothing = () => /^(count|total)$/i.test(name) ? 0 : /^array_agg$/i.test(name) ? [] : null;
+    aggr[name] = (v, held, stage, separator, direction) => {
+      // Nothing held is a query over no rows at all.
+      if (stage === 3)
+        return held?.any ? step(undefined, held.acc, 3, separator, direction) : name === "SUM" && !held ? 0 : nothing();
+      const next = held ?? { any: false, acc: undefined };
+      if (absent(v) || Number.isNaN(v)) return next;
+      next.acc = step(v, next.acc, next.any ? 2 : 1, separator, direction);
+      next.any = true;
+      return next;
+    };
+  }
 
   // Scalars over arrays. Two-argument aggregates are not expressible in
   // AlaSQL's single-value protocol, so these pair with array(): corr(array(x), array(y)).
@@ -4489,7 +4599,7 @@ export const register = (alasql) => {
   fn.soundex = (s) => soundex(str("soundex", 1, s));
 
   // Dates, all UTC. AlaSQL's own keep their names and answers, read through date(). A blank answers a blank.
-  const std = alasql.stdfn, { CONVERT, DATE_ADD, DATE_SUB } = std;
+  const { CONVERT, DATE_ADD, DATE_SUB } = std;
   // As text a date is its ISO spelling, never the host's zone. On a prototype, so `->` cannot read the function.
   const iso = Object.create(Date.prototype, {
     toString: {
@@ -4499,7 +4609,7 @@ export const register = (alasql) => {
     },
   });
   const read = (name, v, answer) => {
-    if (absent(v)) return v === undefined ? undefined : null;
+    if (absent(v)) return none(v);
     const got = answer(date(name.toLowerCase(), v));
     return got instanceof Date ? Object.setPrototypeOf(got, iso) : got;
   };
@@ -4518,8 +4628,21 @@ export const register = (alasql) => {
   for (const [name, part] of Object.entries(parts)) std[name] = (v) => read(name, v, part);
   std.NOW = std.GETDATE = std.CURRENT_TIMESTAMP = () => new Date().toISOString().slice(0, -1).replace("T", " ");
   std.CURDATE = std.CURRENT_DATE = () => new Date().toISOString().slice(0, 10);
-  std.DATE_ADD = std.ADDDATE = (v, ms) => read("date_add", v, (d) => DATE_ADD(d, ms));
-  std.DATE_SUB = std.SUBDATE = (v, ms) => read("date_sub", v, (d) => DATE_SUB(d, ms));
+  const counted = (name, unit, eg, n, answer) => {
+    if (absent(n)) return none(n);
+    if (typeof n !== "number") throw fail(`${name}() argument 2`, `a number of ${unit}`, show(n), `e.g. ${eg}`);
+    return answer();
+  };
+  const shifted = (name, shift_) => (v, ms) =>
+    counted(
+      name,
+      "milliseconds",
+      `${name.toUpperCase()}(created_at, 86400000)`,
+      ms,
+      () => read(name, v, (d) => shift_(d, ms)),
+    );
+  std.DATE_ADD = std.ADDDATE = shifted("date_add", DATE_ADD);
+  std.DATE_SUB = std.SUBDATE = shifted("date_sub", DATE_SUB);
   const span = (name, period) => {
     const ms = std.INTERVAL(1, str(name, "unit", period));
     if (ms) return ms;
@@ -4528,11 +4651,8 @@ export const register = (alasql) => {
   };
   std.DATEADD = (period, n, v) => {
     const ms = span("dateadd", period), u = period.toLowerCase();
-    return read(
-      "dateadd",
-      v,
-      (d) => ["year", "quarter", "month"].includes(u) ? shift(u, n, d) : new Date(d.getTime() + n * ms),
-    );
+    const move = (d) => ["year", "quarter", "month"].includes(u) ? shift(u, n, d) : new Date(d.getTime() + n * ms);
+    return counted("dateadd", "units", "dateadd(day, 7, created_at)", n, () => read("dateadd", v, move));
   };
   std.DATEDIFF = (period, a, b) => {
     const ms = span("datediff", period);
@@ -4540,7 +4660,8 @@ export const register = (alasql) => {
   };
   std.CONVERT = (v, to) => {
     const type = to.dbtypeid?.toUpperCase();
-    if (!["DATE", "DATETIME", "DATETIME2"].includes(type)) return CONVERT(v, to);
+    if (!["DATE", "DATETIME", "DATETIME2"].includes(type))
+      return missing(v) || (absent(v) && !/CHAR|STRING|TEXT/.test(type)) ? none(v) : CONVERT(v, to);
     return read("cast", v, (d) => {
       const text = d.toISOString().slice(0, -1).replace("T", " ").replaceAll("-", ".");
       return type === "DATE" ? text.slice(2, 10) : text;

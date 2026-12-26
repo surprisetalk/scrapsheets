@@ -249,7 +249,7 @@ export const glue = async (
 
   // The one thing the harness has to reach afterwards: the refusal hook lives on
   // this instance, and `Repo` is where src/index.html hands it over.
-  let adapter!: { socket?: unknown; receiveMessage: (data: unknown) => void };
+  let adapter!: { socket?: unknown; peerId?: string; receiveMessage: (data: unknown) => void };
   let repo!: { find: (id: string) => Promise<{ doc: () => unknown } | null> };
   // Documents the page made for itself, in the order it made them.
   const created: Record<string, unknown>[] = [];
@@ -285,6 +285,7 @@ export const glue = async (
         constructor(options: { network: (typeof adapter)[] }) {
           adapter = options.network[0];
           super({ network: [] });
+          adapter.peerId = this.peerId;
           repo = this as unknown as typeof repo;
         }
       }
@@ -356,6 +357,13 @@ export const glue = async (
     `Expected the page at ${url} to render, received an empty body. Source: glue() owns the process ` +
       `globals for the life of its page. Fix: await each glue() before starting the next.`,
   );
+  // The adapter asserts it has a socket before reading a frame, and connecting for real would open one to the API, so it
+  // is given something to find.
+  const hear = async (frame: Record<string, unknown>) => {
+    adapter.socket = { readyState: 1 };
+    adapter.receiveMessage(cbor.encode({ senderId: "s", ...frame }));
+    await settle();
+  };
   return {
     app,
     settle,
@@ -457,22 +465,21 @@ export const glue = async (
         reader.onerror = () => reject(reader.error);
         reader.readAsText(file as Blob);
       }),
-    // The sync server refuses a viewer's write with this frame. The adapter
-    // asserts it has a socket before reading one, and connecting for real would
-    // open one to the API, so it is given something to find.
-    refuse: async (documentId: string, message: string) => {
-      adapter.socket = { readyState: 1 };
-      adapter.receiveMessage(cbor.encode({ type: "error", senderId: "s", targetId: "t", documentId, message }));
-      await settle();
-    },
+    // The sync server refuses a viewer's write with this frame.
+    refuse: (documentId: string, message: string) => hear({ type: "error", targetId: "t", documentId, message }),
+    /** Any other frame of the sync server. */
+    hear: (frame: Record<string, unknown>) => hear(frame),
+    /** The peer id the socket joins under, and the one the repo stamps on what it sends. */
+    peerIds: () => [adapter.peerId, (repo as unknown as AutomergeRepo).networkSubsystem.peerId as string],
     // The sync server's reply once it has taken a write: a sync frame whose
     // heads are the document's, which include the head this browser wrote.
-    land: async (documentId: string, heads: string[]) => {
-      adapter.socket = { readyState: 1 };
-      const data = encodeSyncMessage({ heads, need: [], have: [], changes: [] });
-      adapter.receiveMessage(cbor.encode({ type: "sync", senderId: "s", targetId: "t", documentId, data }));
-      await settle();
-    },
+    land: (documentId: string, heads: string[]) =>
+      hear({
+        type: "sync",
+        targetId: "t",
+        documentId,
+        data: encodeSyncMessage({ heads, need: [], have: [], changes: [] }),
+      }),
     // The timers the page started, and nothing else. `dom.window.close()`
     // does not stop jsdom's animation frames, so a frame the page has already
     // asked for fires against a closed window and throws reading `location` off

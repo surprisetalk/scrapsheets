@@ -38,6 +38,7 @@ import {
   rfmSql,
   scanRefs,
   selectTypes,
+  toRecords,
 } from "./src/sql.mjs";
 
 type Row = Record<string, unknown>;
@@ -1412,6 +1413,201 @@ Deno.test("an aggregate over a call skips the rows the call answers no value for
         "gap",
       ]);
       assertEquals(data.map((row) => Object.values(row)), [[2026, 6, 9, 4.5, 2, "2026-03-05T00:00:00.000Z", 1]], name);
+    }
+  }
+});
+
+Deno.test("every aggregate skips a blank and keeps a 0, over a column, a call and an expression, in both engines", () => {
+  type Reads = [string, (x: never) => unknown][];
+  const { fn } = engines[0][1];
+  const at = (text: string) => Date.parse(text.length > 10 ? `${text.replace(" ", "T")}Z` : text);
+  const house = (call: string, ...rest: unknown[]): Reads[number] => {
+    const args = ["x", ...rest.map((v) => typeof v === "string" ? `'${v}'` : v)].join(", ");
+    return [`${call}(${args})`, (x) => fn[call](x, ...rest)];
+  };
+  const numbers: Reads = [
+    ["x", (x) => x],
+    ["-x", (x) => -x],
+    ["x + 1", (x) => x + 1],
+    ["abs(x) + 1", (x) => Math.abs(x) + 1],
+    ["abs(x)", Math.abs],
+    ["floor(x)", (x) => x],
+    ["ceil(x)", (x) => x],
+    ["ceiling(x)", (x) => x],
+    ["round(x)", (x) => x],
+    ["sqrt(x)", Math.sqrt],
+    ["exp(x)", (x) => Math.pow(Math.E, x)],
+    ["power(x, 2)", (x) => x ** 2],
+    ["power(2, x)", (x) => 2 ** x],
+    ["cast(x as int)", (x) => x],
+    ["cast(x as float)", (x) => x],
+    ["cast(x as string)", String],
+    ["ifnull(x, null)", (x) => x],
+    ["coalesce(x, null)", (x) => x],
+    ["Number(x)", (x) => x],
+    ["String(x)", String],
+    ["dateadd(day, x, '2026-01-01')", (x) => new Date(Date.UTC(2026, 0, 1 + x))],
+    ["date_add('month', x, '2026-01-01')", (x) => new Date(Date.UTC(2026, x, 1)).toISOString()],
+    ["DATE_ADD('2026-01-01', x)", (x) => new Date(Date.UTC(2026, 0, 1) + x)],
+    ["subdate('2026-01-01', x)", (x) => new Date(Date.UTC(2026, 0, 1) - x)],
+    house("haversine_km", 1, 1, 1),
+    house("geohash", 1, 5),
+    house("width_bucket", -10, 30, 6),
+  ];
+  type Text = (x: string) => unknown;
+  const texts = ([
+    ["x", (x) => x],
+    ["len(x)", (x) => x.length],
+    ["length(x)", (x) => x.length],
+    ["lower(x)", (x) => x],
+    ["upper(x)", (x) => x.toUpperCase()],
+    ["trim(x)", (x) => x],
+    ["ltrim(x)", (x) => x],
+    ["rtrim(x)", (x) => x],
+    ["instr(x, 'a')", (x) => x.indexOf("a") + 1],
+    ["substr(x, 2)", (x) => x.slice(1)],
+    ["mid(x, 1, 2)", (x) => x.slice(0, 2)],
+    ["ascii(x)", (x) => x.charCodeAt(0)],
+    ["replace(x, 'a', 'z')", (x) => x.replaceAll("a", "z")],
+    ["regexp_like(x, 'a')", (x) => x.includes("a")],
+    house("levenshtein", "abd"),
+    house("soundex"),
+  ] as [string, Text][]) as Reads;
+  const dates = ([
+    ["x", (x) => x],
+    ["date(x)", (x) => new Date(at(x))],
+    ["month(x)", (x) => new Date(at(x)).getUTCMonth() + 1],
+    ["hour(x)", (x) => new Date(at(x)).getUTCHours()],
+    ["datediff(day, x, '2026-06-02')", (x) => Math.trunc((at("2026-06-02") - at(x)) / 86400000)],
+    ["dateadd(day, 1, x)", (x) => new Date(at(x) + 86400000)],
+    house("iso_week"),
+    house("fiscal_year", 10),
+  ] as [string, Text][]) as Reads;
+
+  type Known = number & string & Date;
+  const sorted = (v: Known[]) => [...v].sort((a, b) => a > b ? 1 : a < b ? -1 : 0);
+  const sum = (v: number[]) => v.reduce((a, b) => a + b, 0);
+  const variance = (v: number[], less: number) =>
+    v.length > less ? sum(v.map((x) => (x - sum(v) / v.length) ** 2)) / (v.length - less) : 0;
+  const quarter = (n: number) => (v: Known[]) => {
+    const p = n * (v.length + 1) / 4;
+    return sorted(v)[Number.isInteger(p) ? p - 1 : Math.floor(p)];
+  };
+  const text = (v: unknown) => v instanceof Date ? v.toISOString() : String(v);
+  const ends = (end: number) => (v: Known[]) =>
+    sorted(v.filter((x) => typeof x === "number" || x as unknown instanceof Date)).at(end);
+  const any: Record<string, (v: Known[]) => unknown> = {
+    "count(": (v) => v.length,
+    "count(distinct ": (v) => new Set(v.map(text)).size,
+    "min_text(": (v) => v.map(text).sort()[0],
+    "max_text(": (v) => v.map(text).sort().at(-1),
+    "array_agg(": (v) => v,
+    "group_concat(": (v) => v.map(text).join(),
+    "mode(": (v) => v.find((x) => v.every((y) => v.filter((z) => z === y).length <= v.filter((z) => z === x).length)),
+    "quart(": quarter(1),
+    "quart2(": quarter(2),
+    "quart3(": quarter(3),
+  };
+  const compared = { "min(": ends(0), "max(": ends(-1) };
+  const added: Record<string, (v: number[]) => unknown> = {
+    "sum(": sum,
+    "sum(distinct ": (v) => sum([...new Set(v)]),
+    "total(": sum,
+    "avg(": (v) => sum(v) / v.length,
+    "median(": (v) => (sorted(v as Known[])[(v.length - 1) >> 1] + sorted(v as Known[])[v.length >> 1]) / 2,
+    "var(": (v) => variance(v, 1),
+    "varp(": (v) => variance(v, 0),
+    "stdev(": (v) => Math.sqrt(variance(v, 1)),
+    "stdevp(": (v) => Math.sqrt(variance(v, 0)),
+    "stddev(": (v) => Math.sqrt(variance(v, 0)),
+    "std(": (v) => Math.sqrt(variance(v, 0)),
+  };
+  // A blank is no value, whichever of the two spellings of none it has. A float is compared to nine digits.
+  const flat = (v: unknown): unknown =>
+    typeof v === "number"
+      ? Number(v.toPrecision(9)) + 0
+      : Array.isArray(v)
+      ? v.map(flat)
+      : v instanceof Date
+      ? v.toISOString()
+      : v ?? null;
+  const blank = (v: unknown) => v === null || v === undefined || v === "" || Number.isNaN(v);
+  // The blank takes each place in the group, and the 0 follows it.
+  const orders = (xs: unknown[]) => xs.map((_, i) => [...xs.slice(i), ...xs.slice(0, i)]);
+
+  for (
+    const [reads, values] of [
+      [numbers, [0, 5, 3]],
+      [texts, ["0", "abc", "a"]],
+      [dates, ["1970-01-01", "2026-03-05", "2026-06-01 07:08:09"]],
+    ] as [Reads, unknown[]][]
+  ) {
+    for (const [sql, read] of reads) {
+      // An operator reads an empty text its own way, and an empty text has a length.
+      // One of our own functions reads undefined as a column nobody has, and refuses it.
+      const ours = sql.replace(/\(.*/, "") in fn;
+      const blanks = [null, ...(ours ? [] : [undefined]), ...(/^(x|\w+\(.*\))$/.test(sql) ? [""] : [])];
+      const groups = blanks.flatMap((none) => orders([none, ...values]));
+      const rows = groups.flatMap((xs, g) => xs.map((x) => ({ g, x })));
+      const kept = groups.map((xs) =>
+        xs.filter((x) => reads === texts ? x !== null && x !== undefined : !blank(x))
+          .map((x) => read(x as never)).filter((v) => !blank(v)) as Known[]
+      );
+      const all = { ...any, ...compared, ...(kept[0].every((v) => typeof v === "number") ? added : {}) };
+      // Every aggregate reads the column. A call or an expression is the same value to each, so a few read it.
+      const oracle = Object.fromEntries(
+        Object.entries(all).filter(([call]) =>
+          sql === "x" || ["min(", "max(", "avg(", "count(", "varp("].includes(call)
+        ),
+      );
+      const want = kept.map((v) => Object.values(oracle).map((of) => flat(of(v as never))));
+      const list = Object.keys(oracle).map((call, i) => `${call}${sql}) as a${i}`).join(", ");
+      for (const [name, engine] of engines) {
+        const got = engine(`select g, ${list} from ? group by g`, [rows]).data;
+        for (const [i, row] of got.entries()) {
+          assertEquals(
+            Object.keys(oracle).map((call, j) => [call, flat(row[`a${j}`])]),
+            Object.keys(oracle).map((call, j) => [call, want[i][j]]),
+            `${name}: ${sql} over ${JSON.stringify(groups[i])}`,
+          );
+        }
+      }
+    }
+  }
+
+  const rows = [{ g: 1, n: null, t: "", b: null }, { g: 1, n: 0, t: "a", b: 5n }, { g: 2, n: 4, t: null, b: 2n }];
+  for (const [name, engine] of engines) {
+    const ask = (sql: string) => engine(sql, [rows]).data.map((row) => Object.values(row).map(flat));
+    // No value is no answer, and only a count or a total of nothing is 0.
+    const nothing =
+      "select sum(n), avg(n), min(n), varp(n), median(n), min_text(t), mode(n), count(n), total(n) from ?";
+    assertEquals(ask(`${nothing} where n is null`), [[null, null, null, null, null, null, null, 0, 0]], name);
+    assertEquals(ask(`${nothing} where g = 9`), [[0, null, null, null, null, null, null, 0, 0]], name);
+    assertEquals(ask("select sum(b), avg(b), min(b), max(b), total(b), count(b) from ?"), [[7n, 3n, 2n, 5n, 7n, 2]]);
+    assertEquals(ask("select g, median(n), min(n) from ? group by rollup(g)"), [[null, 2, 0], [1, 0, 0], [2, 4, 4]]);
+    assertEquals(ask("select median(case when t = 'a' then 1 else 3 end) from ?"), [[3]], name);
+    assertEquals(ask("select g, min(n) from ? group by g having min(n) < 1 order by max(n)"), [[1, 0]], name);
+    const names = engine("select min(abs(n)), COUNT(distinct n), sum(n) + 1 from ?", [rows]).columns;
+    assertEquals(names.map((c) => c.columnid), ["MIN(ABS(n))", "COUNT(DISTINCT n)", "SUM(n) + 1"], name);
+    // An absent cell of a column the sheet has is a blank, and a column it does not have is a misspelling.
+    const cells = toRecords([{ 0: { name: "lat", key: "0" }, 1: { name: "k", key: "1" } }, { 0: 1, 1: 1 }, { 1: 2 }]);
+    assertEquals(cells[1], { lat: null, k: 2 });
+    assertEquals(engine("select count(haversine_km(lat, 1, 1, 1)) as v from ?", [cells]).data, [{ v: 1 }], name);
+    assertEquals(engine("select count(haversine_km(-lat, 1, 1, 1)) as v from ?", [cells]).data, [{ v: 1 }], name);
+    // A value that is wrong and not blank is still refused, and so is a blank outside an aggregate.
+    for (
+      const call of ["sum(haversine_km(latt, 1, 1, 1))", "max(haversine_km('x', 1, 1, 1))", "haversine_km(n, 1, 1, 1)"]
+    ) {
+      assertThrows(() => ask(`select ${call} from ?`), Error, "haversine_km() argument 1 received", `${name}: ${call}`);
+    }
+    for (const call of ["dateadd(year, '6', t)", "DATE_ADD(t, '6')", "adddate(t, '6')", "subdate(t, '6')"])
+      assertThrows(() => engine(`select ${call} from ?`, [[{ t: "2026-01-31" }]]), Error, 'received string "6"', call);
+    for (const call of ["dateadd(day, n, '2026-01-31')", "DATE_SUB('2026-01-31', n)", "abs(n)", "len(t)", "-n"]) {
+      assertEquals(
+        flat(Object.values(engine(`select ${call} from ?`, [[{ n: null, t: null }]]).data[0])[0]),
+        null,
+        call,
+      );
     }
   }
 });
