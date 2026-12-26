@@ -45,11 +45,11 @@ The base is `https://sheets-api.scrap.land`. `:id` is a sheet id, such as `table
 - `POST /mcp/:id`: MCP over one sheet. An agent lists, reads, queries and writes that sheet, reads the resource
   `sheet://:id`, and has the prompt `describe_sheet`.
 - `GET /export/:id.csv`, `GET /export/:id.parquet`: the sheet as a file.
-- `POST /library/:id/secret`: `{"name":"weather","value":"..."}` sets a secret. A second write rotates it, and the value
-  before still verifies until a third write. `{"name":"api"}` with no value mints a key for this one sheet and answers
-  it once; `api-read` mints the read-only key. `hook` is the webhook signing key. `hook:stripe`, `hook:github` or
-  `hook:shopify` checks that provider's own signature against its own header. `GET` answers names and timestamps, never
-  a value.
+- `POST /library/:id/secret`: `{"name":"weather","value":"..."}` sets a secret, on one line. A second write rotates it,
+  and the value before still verifies until a third write. `{"name":"api"}` with no value mints a key for this one sheet
+  and answers it once; `api-read` mints the read-only key. `hook` is the webhook signing key. `hook:stripe`,
+  `hook:github` or `hook:shopify` checks that provider's own signature against its own header. `GET` answers names and
+  timestamps, never a value.
 - `POST /net/:id`: a webhook delivery becomes a row. It must be signed, and each signature is accepted once. A `v2`
   signature covers the timestamp, the path with its query, and the body. The older `v1` covers the body alone.
   `meta.scheme` on each row says which one verified it.
@@ -103,8 +103,8 @@ A net-http sheet is a feed. Its settings:
   `upstream: true` on an alert also runs it when a feed it reads stores a new row.
 - The body is read by the type that the answer declares: CSV, TSV, NDJSON, gzip, RSS, Atom, Parquet, XML, the one table
   of an HTML page, or the one readable member of a zip. A body that its type cannot parse is a failed run.
-- A run whose columns differ from the run before is one failed run that keeps its rows. `meta.shape_change` names the
-  columns added, dropped and retyped.
+- A run whose columns differ from the last run that answered is one failed run that keeps its rows and deletes nothing.
+  `meta.shape_change` names the columns added, dropped and retyped.
 - The same body twice is one row. A failed poll is in the feed's log and not in a query over the feed.
 - The poller skips a paused sheet, and the status check leaves it out of the liveness grades.
 
@@ -259,10 +259,10 @@ is `postgresql://postgres@127.0.0.1:5434/postgres`; tests need none. Deploy firs
   document sheet spends one unit: a webhook delivery, a socket report, a whole read through `sheet()`, an append and a
   `write_cells` call (each with its bytes as volume). Computed sheets are free. Spend after the access check. The
   refusal is an unlogged 429.
-- **One account is bounded.** `rateLimit()` on `accountBuckets`. `assertSheetsQuota()` at claim, import and purchase.
-  `assertRoom()` caps rows at `MAX_QUERY_ROWS` at import, at append and on a `write_cells` call that appends.
-  `sendWithinQuota()` caps alert deliveries a day, email and url alike. A refusal that changed what an account keeps or
-  sends says "quota".
+- **One account is bounded.** `rateLimit()` on `accountBuckets`. `assertSheetsQuota()` at claim, import and purchase: a
+  priced one before its Checkout Session, and a paid one is delivered past the cap. `assertRoom()` caps rows at
+  `MAX_QUERY_ROWS` at import, at append and on a `write_cells` call that appends. `sendWithinQuota()` caps alert
+  deliveries a day, email and url alike. A refusal that changed what an account keeps or sends says "quota".
 - **One definition each:** `POLL_OK`, `ALERT_OK`, `RUN_OF`, `RUN_OK`, `pauseSwitch`. `GET /status` and
   `library:freshness` read them. A `null` from `pauseSwitch` is "unknown" in freshness and "running" in status.
 - **Secrets never reach a document.** A net-http header says `{{secret:name}}`, resolved at fetch time into a separate
@@ -330,10 +330,11 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   `apiKeyScope` sets `key_sheet` / `key_scope` (unset under a JWT). `assertKeyWrites` refuses a read-only key where the
   verb is: the path check for `POST /sheet/:id`, and inside `write_cells`. Email through Resend.
 - Sync: automerge `NodeWSServerAdapter` behind a ws-shim over Hono's `upgradeWebSocket`. `syncRole` checks access per
-  message. A viewer's frames are decoded and refused if they carry changes. `grantSync` answers "owner" through
-  `pendingSync` while a claim fetches its document; `PUT /library/:id` deletes the grant once its `sheet_usr` row lands,
-  so a downgrade reaches a minted key at once. Before `syncRole`, every frame that names a document spends one token
-  from a per-connection bucket (`FRAME_RATE` a second, `FRAME_BURST` deep, far above a real client's open) and one from
+  message. A viewer's `sync` and `request` frames are decoded and refused if they carry changes. `grantSync` answers
+  "owner" through `pendingSync` while a claim fetches its document; `PUT /library/:id` deletes the grant when the claim
+  ends, landed or refused, so a downgrade reaches a minted key at once. A document some sheet holds is refused before
+  the grant, whatever type the claim names. Before `syncRole`, every frame that names a document spends one token from a
+  per-connection bucket (`FRAME_RATE` a second, `FRAME_BURST` deep, far above a real client's open) and one from
   `accountFrames`, shared by a signed-in account's connections (`ACCOUNT_FRAME_RATE`, `ACCOUNT_FRAME_BURST`, keyed by
   `usr_id`, bounded by `bound()`, swept with the rate-limit buckets; a signed-out socket has only its own bucket, since
   readers behind one address must not close together), and an `ephemeral` frame also spends one from its own
@@ -399,7 +400,8 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   (`upsert` only) and `rows_path`. `NET_PATH` checks every dotted path; `atNames()` walks one. `netRow()` inserts and
   supersedes in one transaction: `replace` deletes earlier `POLL_OK` rows; `upsert` writes `meta.keys` through
   `rowKeys()` (refuses a missing key and a number past `Number.MAX_SAFE_INTEGER`) and deletes earlier rows whose keys
-  overlap. Only a 2xx supersedes. A 304 keeps the moved row's meta and overwrites only what not-modified changes.
+  overlap. Only a 2xx with no `shape_change` supersedes. A 304 keeps the moved row's meta and overwrites only what
+  not-modified changes.
 - `namedRows()` applies `rows_path` when there is no paging. It refuses an answer that is already an array, and a row
   that is not an object.
 - Pause and run: `paused: true` in `data[0]` skips a net-http or alert sheet and keeps its due entry. A paused sheet
@@ -484,14 +486,15 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 **Outbound**
 
 - `safeFetch` is the one door out. It sends `USER_AGENT` and runs `assertPublicHost()` on the literal and every resolved
-  address. Only a GET follows a redirect. `GET /proxy` reads through `readBody` and refuses past `BODY_CAP`. A DNS
-  not-found is a 400; any other resolver failure is a 502. `holdHost()` writes `hostDue`: the later of the gap and
-  `Retry-After`.
+  address. Only a GET follows a redirect. `GET /proxy` reads through `readBody`, refuses past `BODY_CAP`, and answers
+  under `Content-Security-Policy: sandbox`, because the content type is the origin's. A DNS not-found is a 400; any
+  other resolver failure is a 502. `holdHost()` writes `hostDue`: the later of the gap and `Retry-After`.
 - Webhooks: `POST /library/:id/webhook` needs a signed `ping` to answer 2xx. `flushWebhooks()` posts one signed `change`
   per hook per touched document, heard on storage `doc-saved` / `doc-compacted` (the first save after `doc-loaded` is
   not a change); a net row touches too. Signed with the sheet's `hook` key. A provider-scheme sheet cannot register.
-  Spends `webhooks`. `WEBHOOK_FAILS_MAX` failures disable a hook, which fails `GET /status`. `WEBHOOK_FLUSH_MAX` bounds
-  a flush, cut after a whole document; the rest wait for the next. Owner or editor only.
+  Spends one `webhooks` unit per hook, a sheet's hooks at once; a sheet over its budget waits for the next flush.
+  `WEBHOOK_FAILS_MAX` failures disable a hook, which fails `GET /status`. `WEBHOOK_FLUSH_MAX` bounds a flush, cut after
+  a whole document; the rest wait for the next. Owner or editor only.
 - Exports: `GET /export/:id.{csv,json,ndjson,md,ics,xlsx,parquet}` is one route over `EXPORTS`; add a format by adding a
   row. xlsx: SheetJS 0.20.3 through `npm:@e965/xlsx` (see the `REVIEW:` note above its import), **write only, never
   read**. `xlsxCell` types by `canonicalType`, `XLSX_FORMATS` per column (a duration as a day fraction under
@@ -530,7 +533,7 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   bound parameter, and the op is a fixed fragment. A far SQLSTATE class 22, 42883, 42804 or 42846 is caught inside
   `read` and answered 400, so the run is good. The rest of class 42 (permission, a dropped table) stays a failed run.
 - `checkCodexDsn()` refusals never roll over. `canonicalHost()` normalizes the host; `assertPublicHost()` checks it,
-  unless our own database is on loopback.
+  unless our own database is on loopback. The one host postgres.js would dial must be the host `new URL` read.
 - A codex table ref reads through `sheet()`: `assertSheetAccess`, then `assertSheetEditor` on the codex sheet (a viewer
   gets the 403 of a filtered preview), then `codexRead()`, the one statement `GET /codex/:id/preview` also runs
   (`codexFilters()` parses the filters for both). It asks for `CODEX_PREVIEW_MAX + 1` rows and refuses 413 when they
@@ -551,6 +554,8 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 - Under a key, the authority stops at that sheet: `mcpSheets` narrows the library, `mcpSheetId` refuses another
   `sheet_id`, and `query_sheet` refuses an `@ref` out of it on the raw text; `executeSql` runs `assertKeyRefs` again on
   the expanded text, so a snippet body cannot reach another sheet.
+- A tool that takes no `sheet_id` (`list_sheets`, `query_sheet`) is audited on the sheet in the url, so it needs read
+  access to that sheet.
 - `write_cells` writes the way `POST /sheet/:id` does: `assertKeyWrites`, `mcpSheetId`, the table check,
   `assertSheetEditor` (owner or editor; a viewer share, a purchase and `sheet.public` are refused), every cell checked
   before one change, `assertRoom` when a cell appends, then `spend(sheet_id, "writes", …)`. A refused call spends

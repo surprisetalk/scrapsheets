@@ -895,7 +895,8 @@ const executeSql = async (
     // A query is a read of every sheet it selects from, and the log says so
     // per sheet: the route alone would say "POST /query" about nothing.
     fetch: (sheet_id: string) =>
-      sheet(c, sheet_id, {}, [...path_, sheet_id])
+      // One past the cap, so onLoad refuses a longer log rather than answer over a slice.
+      sheet(c, sheet_id, { limit: String(MAX_QUERY_ROWS + 1) }, [...path_, sheet_id])
         .then(async (r) => {
           // A codex ref is audited under its codex sheet, the id its members read the log by.
           await record(codexRef(sheet_id)?.sheet_id ?? sheet_id, c.get("usr_id"), "query", c.get("via") ?? "jwt");
@@ -1290,7 +1291,8 @@ const cselect = async ({
 };
 
 const page = (c: Context) => ({ data, offset, count }: Page) => {
-  c.header("Content-Range", `${offset}-${offset + data.length - 1}/${count}`);
+  // data[0] is the column row, and "*" is how the header spells no rows.
+  c.header("Content-Range", `${data.length > 1 ? `${offset}-${offset + data.length - 2}` : "*"}/${count}`);
   return c.json({ data }, 200);
 };
 
@@ -1626,11 +1628,13 @@ const syncRole = async (auth: WsAuth, documentId: string): Promise<Role | null> 
 // traffic (heads, "have you got this?") carries no changes and must keep
 // flowing, or a viewer could never load the sheet at all.
 const carriesChanges = (msg: { type?: string; data?: unknown }): boolean => {
-  if (msg.type !== "sync") return false;
-  const bytes = msg.data instanceof Uint8Array ? msg.data : undefined;
-  if (!bytes) return false;
+  // automerge-repo applies the changes in a "request" the way it applies a "sync"'s.
+  if (msg.type !== "sync" && msg.type !== "request") return false;
+  if (msg.data === undefined) return false;
+  // automerge reads any array of numbers as bytes, and no real client sends one.
+  if (!(msg.data instanceof Uint8Array)) return true;
   try {
-    return Automerge.decodeSyncMessage(bytes).changes.length > 0;
+    return Automerge.decodeSyncMessage(msg.data).changes.length > 0;
   } catch {
     // An unreadable payload from a viewer is not something to forward on faith.
     return true;
@@ -2203,8 +2207,8 @@ export const flushFolds = async (now = Date.now()): Promise<void> => {
 };
 
 // One broom, every RATE_LIMIT_WINDOW_MS. It evicts rate-limit buckets and
-// per-sheet delivery budgets that have gone idle, drops the poller's due times
-// that have already passed, and flushes the fold counts of bursts that stopped
+// per-sheet delivery budgets that have gone idle, drops the host holdoffs that
+// have already passed, and flushes the fold counts of bursts that stopped
 // -- every one of those maps grows with traffic, every one is capped by bound(),
 // and every one is swept on the same minute LOG_EVERY_MS folds on. An idle
 // budget is a full one, so dropping it loses nothing.
@@ -2218,10 +2222,8 @@ setInterval(() => {
     if (now - bucket.lastRefill > HOOK_WINDOW_S * 1000)
       hookBuckets.delete(key);
   }
-  // A due time already past says exactly what the map's absence says, so the
-  // entry is dead weight -- and this is how a sheet that was deleted, or a host
-  // nothing points at any more, stops being remembered.
-  for (const [key, due] of netDue) if (due <= now) netDue.delete(key);
+  // A holdoff already past says exactly what the map's absence says. A feed's
+  // due time does not: the poller takes the longest overdue first.
   for (const [key, due] of hostDue) if (due <= now) hostDue.delete(key);
   flushFolds().catch((err) => console.error("fold flush:", err));
 }, RATE_LIMIT_WINDOW_MS);
@@ -2779,7 +2781,8 @@ const fulfillPurchase = async (
   }
   // On the transaction's own connection: the test database has one, and a
   // query on the pool while the transaction holds it waits forever.
-  await assertSheetsQuota(usr_id, tx);
+  // A paid buyer was checked before the Checkout Session: refusing here would keep the money.
+  if (!stripe_session_id) await assertSheetsQuota(usr_id, tx);
   const row_0 = sheet.type === "template" ? sheet.row_0.data : [];
   const doc_id = sheet.sell_type.startsWith("codex-")
     ? Math.random().toString().slice(2)
@@ -3710,7 +3713,7 @@ const fetchFailure = (
   repro: curlFor(res?.url || url, headers, method, body),
 });
 
-// Both hold a *future* due time: one entry per net-http sheet that ever polled
+// Both hold a due time: one entry per net-http sheet that ever polled
 // and one per host that ever answered, deleted sheets and dead hosts included,
 // so neither is bounded by anything the deployment holds. Evicting a live entry
 // re-polls that sheet or host early and loses nothing, which is what makes
@@ -5502,7 +5505,7 @@ const netRow = async (
       where sheet_id = ${sheet_id} and meta->>'sig' = ${String(meta.sig)}
       returning net_id
     `;
-    if (!good || !storing || storing.mode === "append") return;
+    if (!good || meta.shape_change || !storing || storing.mode === "append") return;
     // The row this run is, whether it was inserted or was the repeat that moved
     // to now. Nothing else can have happened: the insert is refused only by the
     // digest index, and the row it matched is the one the update just took.
@@ -5583,7 +5586,9 @@ export const pollNetSheet = async (
   // failure row does not hold that body.
   // `interval` rides it too, for GET /status: a poll that throws before its
   // schedule is read keeps the hour the due map just assumed.
-  const carried: { cursor?: string; interval: number } = { interval: 3600 };
+  // `shape` rides it as well, so a failed poll does not hide a change of columns
+  // between the good runs on either side of it.
+  const carried: { cursor?: string; interval: number; shape?: Record<string, string> } = { interval: 3600 };
   try {
     // The last row is where this feed's state lives: the validators the last
     // good body carried, the watermark it was fetched at, and how many
@@ -5596,6 +5601,7 @@ export const pollNetSheet = async (
     // spells DELETE, a url that will not parse and a document that will not
     // load all land in the catch below, and a failure row written without the
     // watermark in hand is a feed asked for all of history on the next poll.
+    // By created_at first: a repeat moves an older row to now and keeps its net_id.
     const [prev]: {
       net_id: string;
       meta: {
@@ -5607,10 +5613,11 @@ export const pollNetSheet = async (
       };
     }[] = await sql`
       select net_id, meta from net where sheet_id = ${sheet_id} and meta->>'scheme' is null
-      order by net_id desc limit 1
+      order by created_at desc, net_id desc limit 1
     `;
     const was = prev?.meta ?? {};
     if (was.cursor) carried.cursor = String(was.cursor);
+    if (was.shape) carried.shape = was.shape;
     const config = (await automerge.find<{ data: [NetHttp] }>(doc_id as AnyDocumentId)).doc()?.data?.[0];
     if (!config) throw new Error("The document has no config in data[0].");
     // Obeyed before anything else the document says: nothing is fetched and
@@ -5991,6 +5998,10 @@ export const pollNetSheet = async (
 
 export const pollNetOnce = async (fetcher = safeFetch, now = Date.now()): Promise<void> => {
   const sheets = await sql`select sheet_id, doc_id from sheet where type = 'net-http'`;
+  // The longest overdue first, or slow sheets at the front of the table spend every cycle's budget.
+  sheets.sort((a: { sheet_id: string }, b: { sheet_id: string }) =>
+    (netDue.get(a.sheet_id) ?? 0) - (netDue.get(b.sheet_id) ?? 0)
+  );
   const cycleStart = Date.now();
   for (const { sheet_id, doc_id } of sheets) {
     if ((netDue.get(sheet_id) ?? 0) > now) continue;
@@ -6101,17 +6112,23 @@ export const flushWebhooks = async (fetcher = safeFetch, now = Date.now()): Prom
     console.error(`webhooks: a flush takes ${WEBHOOK_FLUSH_MAX} hooks, its bound; ${rest.length} wait for the next`);
     for (const { doc_id } of rest) touch(doc_id);
   }
-  for (let i = 0; i < batch.length; i += WEBHOOK_PARALLEL) {
+  // Charged by the sheet before anything is posted: one over its budget is announced again whole, so its change is
+  // late rather than lost and no hook hears it twice.
+  const paid = [...Map.groupBy(batch, (hook) => hook.sheet_id)].flatMap(([sheet_id, mine]) => {
+    try {
+      spend(sheet_id, "webhooks", mine.length, 0, "change the sheet less often");
+      return mine;
+    } catch (err) {
+      if (!(err instanceof HTTPException && err.status === 429)) throw err;
+      touch(mine[0].doc_id);
+      return [];
+    }
+  });
+  for (let i = 0; i < paid.length; i += WEBHOOK_PARALLEL) {
     // Each hook on its own: one sheet whose keys cannot be read, or one row
     // the database refuses, must not silence every hook after it.
     await Promise.all(
-      batch.slice(i, i + WEBHOOK_PARALLEL).map(async (hook) => {
-        try {
-          spend(hook.sheet_id, "webhooks", 1, 0, "change the sheet less often");
-        } catch (err) {
-          if (err instanceof HTTPException && err.status === 429) return;
-          throw err;
-        }
+      paid.slice(i, i + WEBHOOK_PARALLEL).map(async (hook) => {
         // A refusal of the url at delivery time -- a host that now resolves
         // inside our network -- is a failure on the row like any other.
         const status = await deliverWebhook(hook, "change", fetcher, now).catch((err) => {
@@ -6640,6 +6657,9 @@ export const pollAlertOnce = async (
   fetcher = safeFetch,
 ): Promise<void> => {
   const sheets = await sql`select sheet_id, doc_id, name, created_by from sheet where type = 'alert'`;
+  sheets.sort((a: { sheet_id: string }, b: { sheet_id: string }) =>
+    (alertDue.get(a.sheet_id) ?? 0) - (alertDue.get(b.sheet_id) ?? 0)
+  );
   const cycleStart = Date.now();
   for (const alert of sheets) {
     if ((alertDue.get(alert.sheet_id) ?? 0) > now) continue;
@@ -6769,6 +6789,9 @@ app.get("/proxy", async (c) => {
     return c.text(body, res.status as 200, {
       "Content-Type": contentType,
       "X-Proxy-Status": String(res.status),
+      // The type is the origin's, so a page opened here would otherwise run its script as this host.
+      "Content-Security-Policy": "sandbox",
+      "X-Content-Type-Options": "nosniff",
     });
   } catch (err) {
     if (err instanceof HTTPException) return c.json(fetchFailure(url, {}, null, err.message), err.status);
@@ -7035,6 +7058,7 @@ app.post("/buy/:id", async (c) => {
       Fix: "set STRIPE_SECRET_KEY in the environment and restart",
     });
   }
+  await assertSheetsQuota(usr_id);
   const stripe = new Stripe(key);
   const [usr] = await sql`select email, stripe_customer_id from usr where usr_id = ${usr_id}`;
   if (!usr) {
@@ -7895,21 +7919,8 @@ app.put("/library/:id", async (c) => {
     return c.json(null, 200);
   }
 
-  // User doesn't have access - check if sheet exists at all
-  const [existingSheet] = await sql`select sheet_id from sheet where sheet_id = ${sheet_id}`;
-
-  if (existingSheet) {
-    bad(403, `That sheet is already claimed by someone else.`, {
-      Expected: `write access to ${sheet_id} for usr ${usr_id}`,
-      Received: "no owner or editor row",
-      Source: "sheet_usr membership",
-      Fix: "ask an owner to share it with you",
-    });
-  }
-
-  // Sheet doesn't exist - create it (user is claiming a new automerge doc)
-  const [type, doc_id] = sheet_id.split(":");
-  if (!type || !doc_id) {
+  const [type, doc_id, extra] = sheet_id.split(":");
+  if (!type || !doc_id || extra !== undefined) {
     bad(400, `That is not a sheet id.`, {
       Expected: "type:doc_id, e.g. table:abc123",
       Received: show(sheet_id),
@@ -7918,42 +7929,66 @@ app.put("/library/:id", async (c) => {
     });
   }
 
+  // By document and not by sheet id: a claim under another type is of the same document, and the grant below is "owner".
+  const [existingSheet] = await sql`select sheet_id from sheet where doc_id = ${doc_id}`;
+
+  if (existingSheet) {
+    bad(403, `That document is already claimed as a sheet.`, {
+      Expected: `a document no sheet holds, or a share on ${sheet_id} for usr ${usr_id}`,
+      Received: "a sheet that holds it, and no share under that id",
+      Source: "sheet.doc_id and sheet_usr",
+      Fix: "ask an owner to share it with you",
+    });
+  }
+
   // Verify the automerge document exists. The doc may live only on the caller's
   // client, so grant sync access for the fetch window.
   grantSync(usr_id, doc_id);
-  const row_0 = await automerge
-    .find<{ data: Table }>(doc_id as AnyDocumentId)
-    .then((hand) => numbered(hand.doc()?.data?.[0] ?? {}) as Table[0])
-    .catch(() => {
-      bad(404, `The document behind that sheet never arrived.`, {
-        Expected: `automerge document ${doc_id} to be reachable`,
-        Received: "none",
-        Source: "the sync server, which reads it from your client during the claim",
-        Fix: "keep the tab open and retry, so the document can be pushed",
+  try {
+    const row_0 = await automerge
+      .find<{ data: Table }>(doc_id as AnyDocumentId)
+      .then((hand) => numbered(hand.doc()?.data?.[0] ?? {}) as Table[0])
+      .catch(() => {
+        bad(404, `The document behind that sheet never arrived.`, {
+          Expected: `automerge document ${doc_id} to be reachable`,
+          Received: "none",
+          Source: "the sync server, which reads it from your client during the claim",
+          Fix: "keep the tab open and retry, so the document can be pushed",
+        });
+      });
+
+    await assertSheetsQuota(usr_id);
+    const sheet = {
+      name,
+      tags,
+      type,
+      doc_id,
+      row_0,
+      created_by: usr_id,
+    };
+
+    await sql`
+      with s as (
+        insert into sheet ${sql(sheet, "type", "doc_id", "name", "tags", "created_by", "row_0")}
+        returning sheet_id, created_by
+      )
+      insert into sheet_usr (sheet_id, usr_id, role) select sheet_id, created_by, 'owner' from s
+    `.catch((err: { code?: string; constraint_name?: string }) => {
+      if (err.code !== "23514" || err.constraint_name !== "sheet_type_check") throw err;
+      bad(400, `That is not a type of sheet.`, {
+        Expected: "a type that the check on sheet.type takes, e.g. table",
+        Received: show(type),
+        Source: "the :id in this path, against schema/db.sql",
+        Fix: `claim it as table:${doc_id}, or under the type its document holds`,
       });
     });
-
-  await assertSheetsQuota(usr_id);
-  const sheet = {
-    name,
-    tags,
-    type,
-    doc_id,
-    row_0,
-    created_by: usr_id,
-  };
-
-  await sql`
-    with s as (
-      insert into sheet ${sql(sheet, "type", "doc_id", "name", "tags", "created_by", "row_0")}
-      returning sheet_id, created_by
-    )
-    insert into sheet_usr (sheet_id, usr_id, role) select sheet_id, created_by, 'owner' from s
-  `;
-  // The sheet_usr row now answers for this account. A grant left standing would
-  // answer "owner" over a downgrade for the rest of its 30 seconds.
-  pendingSync.delete(`${usr_id}/${doc_id}`);
-  invalidateSync(doc_id);
+  } finally {
+    // Claimed, the sheet_usr row answers for this account, and a grant left
+    // standing would answer "owner" over a downgrade for the rest of its 30
+    // seconds. Refused, this account was never the owner.
+    pendingSync.delete(`${usr_id}/${doc_id}`);
+    invalidateSync(doc_id);
+  }
 
   return c.json(null, 201);
 });
@@ -8654,10 +8689,16 @@ app.post("/library/:id/secret", async (c) => {
       Fix: "drop the value field, and store what this route answers with",
     });
   }
-  if (!minted && (typeof value !== "string" || !value || value.length > SECRET_VALUE_CAP)) {
+  // fetch refuses a header value that holds a line break or a NUL by quoting all of it, and the failure row keeps that.
+  const broken = typeof value === "string" && /[\0\r\n]/.test(value);
+  if (!minted && (typeof value !== "string" || !value || value.length > SECRET_VALUE_CAP || broken)) {
     bad(400, `That is not a usable secret value on ${sheet_id}.`, {
-      Received: typeof value !== "string" ? `a ${typeof value}` : `${value.length} characters`,
-      Expected: `a non-empty string of at most ${SECRET_VALUE_CAP} characters`,
+      Received: typeof value !== "string"
+        ? `a ${typeof value}`
+        : broken
+        ? "a value holding a line break or NUL"
+        : `${value.length} characters`,
+      Expected: `a non-empty string of at most ${SECRET_VALUE_CAP} characters on one line`,
       Source: "the value field of the request body",
       Fix: "send the secret as a JSON string; a key file belongs in a codex connection, not here",
     });
@@ -9407,7 +9448,7 @@ const EXPORTS: Record<
     mime: "text/markdown; charset=utf-8",
     render: (_id, cols, rows) => {
       const cell = (val: unknown) =>
-        (val === null || val === undefined ? "" : String(val)).replace(/\|/g, "\\|").replace(/\n/g, "<br>");
+        (val === null || val === undefined ? "" : String(val)).replace(/\|/g, "\\|").replace(/\r\n?|\n/g, "<br>");
       return [
         `| ${cols.map((col) => cell(col.name)).join(" | ")} |`,
         `| ${cols.map(() => "---").join(" | ")} |`,
@@ -9773,7 +9814,7 @@ app.post("/sheet/:id", async (c) => {
       });
     }
     const keys = Object.keys(row);
-    const missing = names.filter((name) => !(name in row));
+    const missing = names.filter((name) => !Object.hasOwn(row, name));
     const extra = keys.filter((key) => !names.includes(key));
     if (missing.length || extra.length) {
       bad(400, `Row ${i + 1} of the request does not match the sheet's columns.`, {
@@ -10176,6 +10217,26 @@ const checkCodexDsn = async (dsn: string, sheet_id: string): Promise<void> => {
       Received: `${extHost}:${ext.port || "5432"}`,
       Source: source,
       Fix: "point it at an external database",
+    });
+  }
+  // postgres.js reads its own host list out of the text after the first "@",
+  // which is not always the host new URL reads. pg() opens nothing until a
+  // statement runs, and what it throws can quote the whole string.
+  const dialled: string[] = (() => {
+    try {
+      return pg(dsn).options.host;
+    } catch {
+      return [];
+    }
+  })();
+  if (dialled.length !== 1 || dialled[0] !== ext.hostname) {
+    bad(400, `The driver does not read one host out of that connection string.`, {
+      Expected: "one hostname or IPv4 address, with any @ # , ? / in the password percent-encoded",
+      Received: `${show(ext.hostname)} to a URL reader, and ${
+        dialled.length ? "something else" : "nothing"
+      } to the driver`,
+      Source: source,
+      Fix: "re-save it as postgresql://user:password@host:port/database",
     });
   }
   // The canonical spelling, not ext.hostname: postgres: hosts stay raw, and
@@ -10948,8 +11009,11 @@ app.post("/mcp/:id", async (c) => {
       if (!tool)
         return rpcErr(-32602, `Unknown tool: ${msg.params?.name}. Available: ${Object.keys(mcpTools).join(", ")}`);
       c.set("via", "mcp");
+      const takesSheet = "sheet_id" in (tool.inputSchema.properties as object);
       let out: unknown;
       try {
+        // Such a tool opens no sheet of its own, and its call is recorded on the one in the url.
+        if (!takesSheet) await assertSheetAccess(c, c.req.param("id"));
         out = await tool.handler(c, msg.params?.arguments ?? {});
       } catch (err) {
         if (!(err instanceof HTTPException)) console.error(`mcp tools/call ${msg.params?.name}:`, err);
@@ -10961,9 +11025,7 @@ app.post("/mcp/:id", async (c) => {
       // Outside the try: a tool that ran is not an error because its row did
       // not land, and a row that cannot land is a 500 like everywhere else.
       // On the sheet the call named, which is the one its owner watches.
-      const target = "sheet_id" in (tool.inputSchema.properties as object)
-        ? mcpSheetId(c, msg.params?.arguments ?? {})
-        : c.req.param("id");
+      const target = takesSheet ? mcpSheetId(c, msg.params?.arguments ?? {}) : c.req.param("id");
       await record(target, c.get("usr_id"), `mcp ${msg.params?.name}`, "mcp");
       return rpc({ content: [{ type: "text", text: JSON.stringify(out) }], structuredContent: out, isError: false });
     }

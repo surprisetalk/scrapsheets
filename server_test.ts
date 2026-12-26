@@ -52,7 +52,7 @@ import {
   WEBHOOKS_PER_SHEET_MAX,
   webhookTimer,
 } from "./main.ts";
-import type { Alert, Col, Query, Sheet, Table } from "./main.ts";
+import type { Alert, Col, NetHttp, Query, Sheet, Table } from "./main.ts";
 import { cohortSql, MAX_NAMES, MAX_QUERY_ROWS, MAX_REF_DEPTH } from "./src/sql.mjs";
 import examplesSql from "./examples.sql" with { type: "text" };
 import {
@@ -672,6 +672,14 @@ Deno.test(async function allTests(t) {
       // A cell holds a scalar, so an object is refused rather than stored as one.
       const nested = await refused({ rows: [{ item: { en: "date" }, qty: 1 }] });
       assert(nested.text.includes("no cell can hold"), nested.text);
+      // "constructor" in {} is true, so a missing column of that name was not missed.
+      const odd = automerge.create<Sheet>({
+        type: "table",
+        data: [arrayify([{ name: "constructor", type: "text", key: "0" }])],
+      });
+      await put(jwt, `/library/table:${odd.documentId}`, {});
+      const inherited = await refused({ rows: [{}] }, `table:${odd.documentId}`);
+      assert(inherited.text.includes(`nothing for "constructor"`), inherited.text);
       const empty = await refused({ rows: [] });
       assert(empty.text.includes("empty rows array"), empty.text);
     }
@@ -1098,6 +1106,11 @@ Deno.test(async function allTests(t) {
         globalThis.fetch = chunks(4) as typeof fetch;
         const whole = await app.request(`/proxy?url=${encodeURIComponent("http://93.184.216.34/whole")}`);
         assertEquals([whole.status, (await whole.text()).length], [200, BODY_CAP], "a body at the cap passes whole");
+        assertEquals(
+          [whole.headers.get("content-security-policy"), whole.headers.get("x-content-type-options")],
+          ["sandbox", "nosniff"],
+          "a proxied page runs no script on this origin",
+        );
       } finally {
         globalThis.fetch = origFetch;
       }
@@ -1237,6 +1250,40 @@ Deno.test(async function allTests(t) {
       const res = await postStripe(payloadFor({ id: "cs_unsold" }, listing.sell_id));
       assertEquals(res.status, 200, await res.text());
       assertEquals((await sql`select * from sheet where buy_id = ${listing.sell_id}`).length, 1);
+    }
+
+    // A full account is refused before it pays, and a buyer who paid is delivered to whatever they hold by then.
+    {
+      const paid = await listPaid("Deliver past the quota");
+      const unpaid = await listPaid("Refuse before paying");
+      const free = await listPaid("Refuse a free one");
+      const [{ sheet_id: free_id }] = await sql`select sheet_id from sheet where sell_id = ${free.sell_id}`;
+      await post(sellerJwt, `/sell/${free_id}`, { price: 0, license: "own" });
+      await sql`
+        insert into sheet (created_by, type, doc_id)
+        select ${buyerId}, 'table', 'buyer-quota-' || g from generate_series(1, ${USER_SHEETS_MAX}) g
+      `;
+      const res = await postStripe(payloadFor({ id: "cs_full" }, paid.sell_id));
+      assertEquals(res.status, 200, await res.text());
+      assertEquals((await sql`select * from sheet where buy_id = ${paid.sell_id}`).length, 1);
+      const origFetch = globalThis.fetch;
+      let asked = 0;
+      Deno.env.set("STRIPE_SECRET_KEY", "sk_test_hunt");
+      globalThis.fetch = (() => {
+        asked++;
+        return Promise.resolve(Response.json({ error: { message: "asked" } }, { status: 401 }));
+      }) as typeof fetch;
+      try {
+        for (const { sell_id } of [unpaid, free]) {
+          const full = await raw(`/buy/${sell_id}`, { method: "POST", body: "{}" });
+          assertEquals(full.status, 413, await full.text());
+        }
+      } finally {
+        globalThis.fetch = origFetch;
+        Deno.env.delete("STRIPE_SECRET_KEY");
+      }
+      assertEquals(asked, 0, "and Stripe hears nothing");
+      await sql`delete from sheet where doc_id like 'buyer-quota-%'`;
     }
 
     {
@@ -1701,6 +1748,17 @@ Deno.test(async function allTests(t) {
         ...options,
       });
       assert(res.status >= 400 && res.status < 500, `a malformed body is the caller's error: ${res.status}`);
+    }
+    // fetch refuses a header value holding one of these by quoting all of it, into a row every viewer reads.
+    for (const brk of ["\n", "\r", "\0"]) {
+      const res = await app.request(`/library/${id}/secret`, {
+        method: "POST",
+        headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
+        body: JSON.stringify({ name: "pasted", value: `FAKEONE${brk}FAKETWO` }),
+      });
+      const said = await res.text();
+      assertEquals(res.status, 400, `${JSON.stringify(brk)} in a secret: ${said}`);
+      assert(said.includes("line break or NUL") && !said.includes("FAKE"), said);
     }
     // `hook:*` is the space verifyDelivery reads, so a name in it that no
     // verifier knows would be written happily and then fail every delivery.
@@ -3173,6 +3231,25 @@ Deno.test(async function allTests(t) {
         const spelledInside = await read();
         assertEquals(spelledInside.status, 400, `${host} is refused: ${await spelledInside.text()}`);
       }
+      // postgres.js takes its hosts from the text after the first "@", and new URL from the text after the last. The
+      // first two dial loopback; the driver refuses the other two itself, the third by quoting the whole string.
+      const codexPort = DB_PORT + 1;
+      for (
+        const dsn of [
+          `postgresql://u:hunter2@127.0.0.1:${codexPort},b@93.184.216.34:${codexPort}/postgres`,
+          `postgresql://u:hunter2%40x@93.184.216.34:${codexPort}#@127.0.0.1:${codexPort},x:${codexPort}/postgres`,
+          `postgresql://u:hunter2@,y@93.184.216.34:${codexPort}/postgres`,
+          `postgresql://u:hunter2@93.184.216.34:${codexPort}/postgres?target_session_attrs=hunter2`,
+        ]
+      ) {
+        await post(jwt, `/codex-db/${doc_id}`, { dsn });
+        const split = await read();
+        const splitSaid = await split.text();
+        assertEquals(split.status, 400, `${dsn} is refused before it is dialled: ${splitSaid}`);
+        assert(splitSaid.includes("The driver"), splitSaid);
+        const [run] = await sql`select body from net where sheet_id = ${sheet_id} order by net_id desc limit 1`;
+        assert(!`${splitSaid}${run.body}`.includes("hunter2"), `no refusal quotes the password: ${splitSaid}`);
+      }
     } finally {
       if (was === undefined) Deno.env.delete("DATABASE_URL");
       else Deno.env.set("DATABASE_URL", was);
@@ -3206,6 +3283,33 @@ Deno.test(async function allTests(t) {
       assertEquals(res.status, 400, `${method} ${route} must be refused, not fail`);
       const text = await res.text();
       assert(text.includes("NUL"), `${method} ${route} must name the byte, got: ${text}`);
+    }
+
+    // A document is claimed once, under any type: the claim grants "owner" over sync while it fetches the document.
+    {
+      const { jwt: viewer, usr_id: viewer_id } = await usr("squatter@example.com");
+      await post(jwt, `/library/${sheet_id}/share`, { email: "squatter@example.com", role: "viewer" });
+      const claim = async (id: string) => {
+        const res = await app.request(`/library/${id}`, {
+          method: "PUT",
+          headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${viewer}` }),
+          body: "{}",
+        });
+        const said = await res.text();
+        const doc_id = id.split(":")[1];
+        assert(!pendingSync.has(`${viewer_id}/${doc_id}`), `a refused claim of ${id} leaves no grant: ${said}`);
+        return { status: res.status, said };
+      };
+      const taken = await claim(`query:${hand.documentId}`);
+      assertEquals(taken.status, 403, taken.said);
+      assert(taken.said.includes("already"), taken.said);
+      const { documentId: loose } = automerge.create<Sheet>({ type: "table", data: [arrayify([])] });
+      const third = await claim(`table:${loose}:x`);
+      assertEquals(third.status, 400, third.said);
+      const foo = await claim(`foo:${loose}`);
+      assertEquals(foo.status, 400, foo.said);
+      assert(foo.said.includes("foo") && foo.said.includes("schema/db.sql"), foo.said);
+      assertEquals((await sql`select 1 from sheet where doc_id = ${loose}`).length, 0);
     }
 
     // A body whose size the caller picks, on a route that parses JSON. One cap
@@ -3751,6 +3855,18 @@ Deno.test(async function allTests(t) {
       `).map((r: { action: string }) => r.action);
     assertEquals(await mcpRows(other_id), ["mcp read_sheet", "mcp write_cells"], "on the sheet the call named");
     assertEquals(await mcpRows(sheet_id), [], "and not on the sheet in the url");
+    // A tool that names no sheet is audited on the url's, so it asks for access to that one.
+    for (const [name, args] of [["list_sheets", {}], ["query_sheet", { code: "select 1 as n" }]]) {
+      const { result } = await post(stranger, `/mcp/${sheet_id}`, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+      assertEquals(result.isError, true, `${name} on a sheet the caller cannot read: ${JSON.stringify(result)}`);
+      assert(result.content[0].text.includes("read access"), result.content[0].text);
+    }
+    assert(!(await trail(owner)).some((x) => x.startsWith("audit-stranger")), "and writes no row on it");
 
     const { data: { key } }: { data: { key: string } } = await post(owner, `/library/${sheet_id}/secret`, {
       name: "api",
@@ -4092,6 +4208,15 @@ Deno.test(async function allTests(t) {
       assertEquals(heard.length, 4 + WEBHOOK_FAILS_MAX, "a re-set hook is tried again");
       assertEquals(JSON.parse(heard.at(-1)!.body).event, "change");
 
+      // A sheet over its budget is late and not silent: the change is posted once the budget is back.
+      await post(jwt, `/sheet/${sheet_id}`, { rows: [{ a: "broke" }] });
+      hookBucket(sheet_id).rows = -1_000_000_000;
+      await flushed();
+      assertEquals(heard.length, 4 + WEBHOOK_FAILS_MAX, "a sheet over its budget posts nothing");
+      hookBucket(sheet_id).rows = WEBHOOKS_PER_SHEET_MAX;
+      await flushed();
+      assertEquals(heard.length, 5 + WEBHOOK_FAILS_MAX, "and the next flush posts the change it held");
+
       // A delivery to a net sheet is a change to it.
       inboxDoc = automerge.create<Sheet>({ type: "net-hook", data: [] });
       const inboxId = `net-hook:${inboxDoc.documentId}`;
@@ -4423,6 +4548,66 @@ Deno.test(async function allTests(t) {
     assertEquals((await deliver(feedId, `[{"id":3}]`)).status, 200);
     assertEquals(await failures(), 0, "a delivery is not a failed poll");
     assertEquals((await status())[polls]["0"], graded, "and moves no poll grade");
+  });
+
+  // A repeat moves an older row to now, so the newest row is the newest created_at and not the highest net_id.
+  await t.step("A feed is compared with the last run that answered, whatever came between", async () => {
+    const { jwt } = await usr("shape-state@example.com");
+    let answer = "";
+    let clock = Date.now() + 120_000_000;
+    const feedOf = async (data: NetHttp) => {
+      const { documentId } = automerge.create<Sheet>({ type: "net-http", data: [data] });
+      await put(jwt, `/library/net-http:${documentId}`, {});
+      return `net-http:${documentId}`;
+    };
+    const poll = async (id: string, body: string): Promise<{ attempt?: number; shape_change?: unknown }> => {
+      answer = body;
+      await pollFeed(
+        id,
+        () => Promise.resolve(answer ? new Response(answer) : new Response("down", { status: 500 })),
+        clock += 61_000,
+      );
+      const [row] = await sql`
+        select body, meta from net where sheet_id = ${id} order by created_at desc, net_id desc limit 1
+      `;
+      return answer ? row.meta : JSON.parse(row.body);
+    };
+
+    const mixed = await feedOf({ url: "https://mixed.test/rows", interval: 60 });
+    for (let i = 0; i < 3; i++) {
+      assertEquals((await poll(mixed, `[{"n":1}]`)).shape_change, undefined);
+      assertEquals(
+        (await poll(mixed, "")).attempt,
+        1,
+        `failure ${i + 1} follows a good run, so it is the first in a row`,
+      );
+    }
+    await poll(mixed, `[{"n":1}]`);
+    assert((await poll(mixed, `[{"m":1}]`)).shape_change, "a renamed column is a change");
+    assert((await poll(mixed, `[{"n":1}]`)).shape_change, "and so is its return");
+    assertEquals((await poll(mixed, `[{"n":1}]`)).shape_change, undefined, "the run after is the new normal");
+    await poll(mixed, "");
+    assertEquals(
+      (await poll(mixed, `[{"k":1}]`)).shape_change,
+      { added: ["k"], dropped: ["n"], retyped: [] },
+      "a failed poll between two good ones does not hide the change",
+    );
+
+    // A run whose shape changed is a failed run, and a failed run deletes nothing.
+    const kept = await feedOf({ url: "https://kept.test/rows", interval: 60, mode: "replace" });
+    const queried = async () => {
+      const { data: [, ...rows] }: { data: Table } = await post(jwt, `/query`, {
+        lang: "sql",
+        code: `select body from @${kept}`,
+        args: [],
+      });
+      return rows.map((r) => String(r.body));
+    };
+    await poll(kept, `[{"a":1}]`);
+    await poll(kept, `[{"b":1}]`);
+    assertEquals(await queried(), [`[{"a":1}]`], "a query still reads the run before the rename");
+    await poll(kept, `[{"b":1}]`);
+    assertEquals(await queried(), [`[{"b":1}]`], "until the new shape comes again");
   });
 
   // A host with no validators answered the same body every poll and every
@@ -5459,6 +5644,51 @@ Deno.test(async function allTests(t) {
     assertEquals((await deliver(hook_id, `{"x":1}`)).status, 200, "the signed delivery is stored");
     await pollAlertOnce(() => Promise.resolve("sent"), Date.now());
     assertEquals(await runs(hookAlert_id), 2, "a stored delivery runs the alert that reads it");
+
+    // A cycle past its budget stops, so whichever sheet has been due longest goes first: in the table's order, slow
+    // sheets at the front shut out the ones behind them. Every other sheet is due after t0.
+    const long = t0 - 3600_000;
+    const feeds: string[] = [];
+    const alerts: string[] = [];
+    const firing = [];
+    for (const i of [0, 1]) {
+      const { documentId: feedDoc } = automerge.create<Sheet>({
+        type: "net-http",
+        data: [{ url: `https://slow${i}.feeds.test/rows.json`, interval: 60 }],
+      });
+      feeds.push(`net-http:${feedDoc}`);
+      await put(jwt, `/library/${feeds[i]}`, {});
+      netDue.set(feeds[i], long - i);
+      const alertDoc = automerge.create<{ data: [Alert] }>({ data: [{ code: "select 1 as n", to: "", interval: 60 }] });
+      alerts.push(`alert:${alertDoc.documentId}`);
+      firing.push(alertDoc);
+      await put(jwt, `/library/${alerts[i]}`, {});
+      await pollAlert(alerts[i], undefined, long - 60_000 - i);
+    }
+    for (const doc of firing) {
+      doc.change((d) => {
+        d.data[0].code = "select 2 as n";
+        d.data[0].to = "slow@example.com";
+      });
+    }
+    // One fetch or one send takes a minute, which is past either half's budget.
+    const realNow = Date.now;
+    let skew = 0;
+    Date.now = () => realNow() + skew;
+    const slowly = <T>(answer: T) => {
+      skew += 60_000;
+      return Promise.resolve(answer);
+    };
+    try {
+      await pollOnce(() => slowly(new Response("[]")), () => slowly("sent"), long);
+    } finally {
+      Date.now = realNow;
+      // The alerts' queries drew on these while the clock ran ahead, so they would refill only once it caught up.
+      rateLimitBuckets.clear();
+      accountBuckets.clear();
+    }
+    assertEquals([await runs(feeds[0]), await runs(feeds[1])], [0, 1], "the feed due longest is polled first");
+    assertEquals([await runs(alerts[0]), await runs(alerts[1])], [1, 2], "and so is the alert");
   });
 
   await t.step("A sheet whose column check holds a number past 2^53 can be claimed", async () => {

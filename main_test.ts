@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
 import * as AM from "@automerge/automerge-repo";
-import { decodeSyncMessage } from "@automerge/automerge";
+import * as Automerge from "@automerge/automerge";
 import { WebSocketClientAdapter } from "@automerge/automerge-repo-network-websocket";
 import Stripe from "stripe";
 import * as XLSX from "xlsx";
@@ -700,6 +700,46 @@ Deno.test(async function allTests(t) {
       assertEquals(stillReadable, "shared", "a viewer should still read after a refused write");
       vAdapter.disconnect();
 
+      // automerge-repo applies the changes in a "request" frame as it does those in a "sync" one, and automerge reads
+      // a plain array of numbers as bytes.
+      const smuggler = await rawPeer(wsUrl(viewer.jwt), "client-smuggler");
+      const forged = Automerge.change(
+        Automerge.clone((await automerge.find<Sheet>(hand.documentId)).doc() as Automerge.Doc<Sheet>),
+        (d) => {
+          (d.data as unknown as Record<string, unknown>[])[1] = { 0: 667 };
+        },
+      );
+      const edit = Automerge.encodeSyncMessage({
+        heads: Automerge.getHeads(forged),
+        need: [],
+        have: [],
+        changes: [Automerge.getLastLocalChange(forged)!],
+      });
+      for (const [type, data] of [["request", edit], ["sync", [...edit]]] as const) {
+        smuggler.ws.send(AM.cbor.encode({
+          type,
+          senderId: smuggler.senderId,
+          targetId: automerge.peerId,
+          documentId: hand.documentId,
+          data,
+        }));
+      }
+      // Answered only after the frame queued before it.
+      want(smuggler.ws, smuggler.senderId, crypto.randomUUID());
+      for (let i = 0; i < 2000 && !smuggler.replies.some((f) => f.type === "doc-unavailable"); i++)
+        await new Promise((r) => setTimeout(r, 5));
+      assertEquals(
+        smuggler.replies.map((f) => f.type).filter((type) => type === "error" || type === "doc-unavailable"),
+        ["error", "error", "doc-unavailable"],
+        "a viewer's edit is refused in either frame, and in either spelling of its bytes",
+      );
+      assertEquals(
+        JSON.stringify((await automerge.find<Sheet>(hand.documentId)).doc()),
+        before,
+        "and does not reach the server copy",
+      );
+      smuggler.ws.close();
+
       // An editor's write does land, and the server says so: its next sync
       // frame for the document carries the editor's new head. That frame is
       // how src/index.html learns a write it once held in this browser has
@@ -714,7 +754,7 @@ Deno.test(async function allTests(t) {
       eAdapter.receiveMessage = (bytes: Uint8Array) => {
         const frame = AM.cbor.decode(new Uint8Array(bytes)) as { type: string; documentId?: string; data?: Uint8Array };
         if (frame.type === "sync" && frame.documentId === hand.documentId)
-          heard.push(decodeSyncMessage(frame.data!).heads);
+          heard.push(Automerge.decodeSyncMessage(frame.data!).heads);
         return receive(bytes);
       };
       eHandle.change((d: Sheet) => {
@@ -851,6 +891,7 @@ Deno.test(async function allTests(t) {
     // page's own fetch is what asks for the rest.
     const bare = await app.request("/shop");
     const total = Number(bare.headers.get("Content-Range")?.split("/")[1]);
+    assertEquals(bare.headers.get("Content-Range"), `0-49/${total}`, "the range counts rows, not the column row");
     assertEquals((await bare.json()).data.length - 1, 50, "a bare /shop still answers only the default page");
     assert(total > 50, "the seeded catalogue is bigger than one default page");
     const [, ...whole] = await get<Table>("", `/shop`, { limit: 500 });
@@ -866,6 +907,8 @@ Deno.test(async function allTests(t) {
     await reject("", `/shop?tags=%00`);
     const [, ...quoted] = await get<Table>("", `/shop`, { tags: "'; drop table sheet; --" });
     assertEquals(quoted.length, 0, "a quote in ?tags= matches no listing rather than breaking the query");
+    const none = await app.request("/shop?tags=no-such-tag");
+    assertEquals(none.headers.get("Content-Range"), "*/0", "no rows is no range");
     const stillThere = await get<Table>("", `/shop`);
     assert(stillThere.length > 1, "the quote did not actually drop the table");
     const repeated = await app.request("/shop?tags=a&tags=b");
@@ -2709,6 +2752,8 @@ Deno.test(async function allTests(t) {
         ],
       });
       await put(jwt, `/library/table:${cal.documentId}`, {});
+      const calMd = await (await exp(`table:${cal.documentId}`, "md")).text();
+      assert(calMd.includes("| Fireworks<br>by the river |"), `CRLF is one break in a cell: ${JSON.stringify(calMd)}`);
       const ics = await exp(`table:${cal.documentId}`, "ics");
       assertEquals(ics.headers.get("content-type"), "text/calendar; charset=utf-8");
       const lines = (await ics.text()).split("\r\n");
@@ -3821,6 +3866,12 @@ Deno.test(async function allTests(t) {
         // The newest survive: the last row written is still the first row read.
         const [, newest] = await get<Table>(jwt, `/net/${busyId}`);
         assertEquals(String(newest.body), `filler ${NET_KEEP + 5}`);
+        const { data: [, counted] }: { data: Table } = await post(jwt, `/query`, {
+          lang: "sql",
+          code: `select count(*) as n from @${busyId}`,
+          args: [],
+        });
+        assertEquals(counted.n, NET_KEEP, "a query over a log reads every row and not its first page");
         // A sheet under the cap loses nothing.
         await trimNet(hookId);
         const [{ n: kept }] = await sql`select count(*)::int as n from net where sheet_id = ${hookId}`;
