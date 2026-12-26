@@ -1,5 +1,6 @@
 // Boots the stack main_test.ts and server_test.ts share: PGlite behind pg-gateway, the codex PGlite, schema, seed.
 // Each file runs in its own process (see the test task), so each binds its own ports.
+import type * as AM from "@automerge/automerge-repo";
 import { assert } from "@std/assert";
 import { PGlite } from "@electric-sql/pglite";
 import { PostgresConnection } from "pg-gateway";
@@ -268,4 +269,20 @@ export const boot = async () => {
       if (started) await (await started).close();
     },
   };
+};
+
+// The client adapter calls itself ready after one second with no server, and find() then answers "unavailable" though it
+// asked nobody. So a client repo waits here for its server before it looks for a document.
+export const peered = async (repo: AM.Repo): Promise<void> => {
+  const started = Date.now();
+  while (!repo.peers.length) {
+    if (Date.now() - started > 30_000) {
+      throw new Error(
+        `Expected the sync server to answer the join of ${repo.networkSubsystem.peerId}, received nothing in ${
+          Date.now() - started
+        } ms. Source: peered() in main_harness.ts. Fix: check that /library/sync takes this token.`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
 };

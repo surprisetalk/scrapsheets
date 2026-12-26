@@ -63,6 +63,7 @@ import {
   deliver,
   get,
   OWN_DSN,
+  peered,
   pollAlert,
   pollFeed,
   post,
@@ -1555,6 +1556,7 @@ Deno.test(async function allTests(t) {
         100,
       );
       const repo = new AM.Repo({ network: [adapter], peerId: peer as AM.PeerId });
+      await peered(repo);
       // Slowness is not a refusal: only find's own answer or its rejection
       // counts. The bound is a crash that reports the time it waited.
       const started = Date.now();
@@ -3240,6 +3242,7 @@ Deno.test(async function allTests(t) {
           `postgresql://u:hunter2%40x@93.184.216.34:${codexPort}#@127.0.0.1:${codexPort},x:${codexPort}/postgres`,
           `postgresql://u:hunter2@,y@93.184.216.34:${codexPort}/postgres`,
           `postgresql://u:hunter2@93.184.216.34:${codexPort}/postgres?target_session_attrs=hunter2`,
+          `postgresql://u:hunter2%off@93.184.216.34:${codexPort}/postgres`,
         ]
       ) {
         await post(jwt, `/codex-db/${doc_id}`, { dsn });
@@ -3247,6 +3250,7 @@ Deno.test(async function allTests(t) {
         const splitSaid = await split.text();
         assertEquals(split.status, 400, `${dsn} is refused before it is dialled: ${splitSaid}`);
         assert(splitSaid.includes("The driver"), splitSaid);
+        assert(splitSaid.includes("any % @") && splitSaid.includes("target_session_attrs"), splitSaid);
         const [run] = await sql`select body from net where sheet_id = ${sheet_id} order by net_id desc limit 1`;
         assert(!`${splitSaid}${run.body}`.includes("hunter2"), `no refusal quotes the password: ${splitSaid}`);
       }
@@ -3310,6 +3314,19 @@ Deno.test(async function allTests(t) {
       assertEquals(foo.status, 400, foo.said);
       assert(foo.said.includes("foo") && foo.said.includes("schema/db.sql"), foo.said);
       assertEquals((await sql`select 1 from sheet where doc_id = ${loose}`).length, 0);
+      // Both held at the fetch, so each has passed the "already claimed" check before either inserts.
+      const { promise: met, resolve: meet } = Promise.withResolvers<void>();
+      const find = automerge.find;
+      let here = 0;
+      automerge.find = (async (...args: Parameters<typeof find>) => {
+        if (++here === 2) meet();
+        await met;
+        return find.apply(automerge, args);
+      }) as typeof find;
+      const both = await Promise.all([claim(`table:${loose}`), claim(`table:${loose}`)])
+        .finally(() => automerge.find = find);
+      assertEquals(both.map((c) => c.status).sort(), [201, 409], both.map((c) => c.said).join("\n"));
+      assert(both.some((c) => c.said.includes("claimed while")), both.map((c) => c.said).join("\n"));
     }
 
     // A body whose size the caller picks, on a route that parses JSON. One cap
@@ -3697,6 +3714,19 @@ Deno.test(async function allTests(t) {
       await pollNetOnce(fetcher, t0 + HOST_GAP_MS + 1);
       assertEquals(calls.filter((u) => u.includes("polite.test")).length, 2, "and past it the other sheet is fetched");
       assertEquals(new Set(calls.filter((u) => u.includes("polite.test"))).size, 2, "each sheet once");
+
+      // Held feeds share the host's holdoff as their due time, so the one that ran longest ago goes first.
+      const crowd = Array.from({ length: 6 }, (_, i) => `https://crowd.test/${i}`);
+      for (const url of crowd) {
+        const hand = automerge.create<Sheet>({ type: "net-http", data: [{ url, interval: 60 }] });
+        await put(jwt, `/library/net-http:${hand.documentId}`, {});
+      }
+      for (let tick = 0; tick < 8; tick++) await pollNetOnce(fetcher, t0 + 100_000 + tick * 15_000);
+      assertEquals(
+        crowd.filter((url) => !calls.includes(url)),
+        [],
+        "every feed on a crowded host gets its turn",
+      );
       hostDue.delete("polite.test");
       hostDue.delete("elsewhere.test");
     }

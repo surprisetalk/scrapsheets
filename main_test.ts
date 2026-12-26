@@ -24,6 +24,7 @@ import {
   netDue,
   PAGE_MAX,
   parseNetHeaders,
+  pendingSync,
   pollNetOnce,
   RATE_LIMIT_KEYS_MAX,
   rateLimitBuckets,
@@ -39,7 +40,20 @@ import {
 import type { Col, NetHttp, Query, Sheet, Table, Template } from "./main.ts";
 import { DATASETS } from "./src/examples.mjs";
 import ala from "alasql";
-import { boot, deliver, FLOOD, get, pollAlert, pollFeed, post, put, reject, request, usr } from "./main_harness.ts";
+import {
+  boot,
+  deliver,
+  FLOOD,
+  get,
+  peered,
+  pollAlert,
+  pollFeed,
+  post,
+  put,
+  reject,
+  request,
+  usr,
+} from "./main_harness.ts";
 
 const ask = async (jwt: string, code: string) => {
   const res = await app.request("/query", {
@@ -62,8 +76,10 @@ const gzip = async (body: string | Uint8Array<ArrayBuffer>) =>
     await new Response(new Blob([body]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer(),
   );
 
-// A sync peer that speaks the wire format itself, joined. The 30 s bound only stops a hang.
-const rawPeer = async (url: string, senderId: string) => {
+const join = (ws: WebSocket, senderId: unknown) =>
+  ws.send(AM.cbor.encode({ type: "join", senderId, peerMetadata: {}, supportedProtocolVersions: ["1"] }));
+// A sync peer that speaks the wire format itself, joined or closed. The 30 s bound only stops a hang.
+const rawJoin = async (url: string, senderId: string) => {
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
   const peer = { ws, senderId, replies: [] as Record<string, unknown>[], shut: false };
@@ -73,10 +89,14 @@ const rawPeer = async (url: string, senderId: string) => {
   await new Promise<void>((resolve) => {
     ws.onopen = () => resolve();
   });
-  ws.send(AM.cbor.encode({ type: "join", senderId, peerMetadata: {}, supportedProtocolVersions: ["1"] }));
+  join(ws, senderId);
   const joined = () => peer.replies.some((f) => f.type === "peer");
-  for (let i = 0; i < 6000 && !joined(); i++) await new Promise((r) => setTimeout(r, 5));
-  assert(joined(), `Expected ${senderId} to join within 30s.`);
+  for (let i = 0; i < 6000 && !joined() && !peer.shut; i++) await new Promise((r) => setTimeout(r, 5));
+  return { peer, joined: joined() };
+};
+const rawPeer = async (url: string, senderId: string) => {
+  const { peer, joined } = await rawJoin(url, senderId);
+  assert(joined, `Expected ${senderId} to join within 30s.`);
   return peer;
 };
 const want = (ws: WebSocket, senderId: string, documentId: unknown) =>
@@ -349,6 +369,7 @@ Deno.test(async function allTests(t) {
     {
       const adapter = new WebSocketClientAdapter(wsUrl(jwt), 100);
       const reader = new AM.Repo({ network: [adapter], peerId: "client-ephemeral-reader" as AM.PeerId });
+      await peered(reader);
       const handle = await reader.find<Sheet>(hand.documentId);
       let heard = 0;
       handle.on("ephemeral-message", () => heard++);
@@ -458,7 +479,7 @@ Deno.test(async function allTests(t) {
       for (const d of docs) await put(jwt, `/library/table:${d.documentId}`, {});
       const adapter = new WebSocketClientAdapter(wsUrl(jwt), 100);
       const repo = new AM.Repo({ network: [adapter], peerId: "client-opens-ten" as AM.PeerId });
-      await repo.networkSubsystem.whenReady();
+      await peered(repo);
       let sent = 0;
       const sock = (adapter as unknown as { socket: WebSocket }).socket;
       const send = sock.send.bind(sock);
@@ -575,10 +596,69 @@ Deno.test(async function allTests(t) {
       for (const key of [...fakes, peerKey]) syncAccessCache.delete(key);
     }
 
+    // One socket is one peer: no socket is sent the documents of a peer id that another account holds.
+    {
+      const until = async (what: string, done: () => boolean) => {
+        for (let i = 0; i < 6000 && !done(); i++) await new Promise((r) => setTimeout(r, 5));
+        assert(done(), `No ${what} within 30s.`);
+      };
+      const secret = automerge.create<Sheet>({
+        type: "table",
+        data: [arrayify([{ name: "a", type: "num", key: 0 }]), { 0: 1 }],
+      });
+      await put(jwt, `/library/table:${secret.documentId}`, {});
+      type Peer = Awaited<ReturnType<typeof rawPeer>>;
+      const synced = (peer: Peer) => peer.replies.filter((f) => f.documentId === secret.documentId).length;
+      // Answered only after every frame queued before it.
+      const barrier = async (peer: Peer) => {
+        const documentId = crypto.randomUUID();
+        want(peer.ws, peer.senderId, documentId);
+        await until(`answer to ${peer.senderId}`, () => peer.replies.some((f) => f.documentId === documentId));
+      };
+
+      const victim = await rawPeer(wsUrl(jwt), "victim");
+      await until("announcement to the victim", () => synced(victim) > 0);
+      const { jwt: evilJwt } = await usr("evil@example.com");
+      const evil = await rawPeer(wsUrl(evilJwt), "evil");
+      join(evil.ws, "victim");
+      await barrier(evil);
+      assertEquals(
+        evil.replies.filter((f) => f.type === "peer").map((f) => f.targetId),
+        ["evil"],
+        "a second join under another peer's id is not answered",
+      );
+      assertEquals(synced(evil), 0, "and brings none of that peer's documents");
+
+      const thief = await rawJoin(wsUrl(evilJwt), "victim");
+      assertEquals(thief.joined, false, "a first join under the id of another account's open socket is refused");
+      const [refusal] = thief.peer.replies;
+      assertEquals(refusal?.type, "error");
+      assertStringIncludes(String(refusal.message), "peer id");
+      const list = await rawJoin(wsUrl(evilJwt), ["victim"] as unknown as string);
+      assertEquals(list.joined, false, "and so is a list that spells the same key");
+      await barrier(victim);
+      assertEquals(victim.shut, false, "the peer that holds the id keeps its socket");
+
+      // A page that reconnects brings its own peer id on a new socket, often before the old one is known to be gone.
+      const back = await rawPeer(wsUrl(jwt), "victim");
+      await until("announcement to the reconnected page", () => synced(back) > 0);
+      await until("close of the socket it replaced", () => victim.shut);
+      await barrier(back);
+      const before = synced(back);
+      secret.change((d) => {
+        (d.data as unknown as Record<string, unknown>[])[1] = { 0: 2 };
+      });
+      want(back.ws, "victim", secret.documentId);
+      await until("sync after the reconnect", () => synced(back) > before);
+      evil.ws.close();
+      back.ws.close();
+    }
+
     // An authenticated client repo syncs a shared doc end-to-end.
     {
       const adapter = new WebSocketClientAdapter(wsUrl(jwt), 100);
       const repo = new AM.Repo({ network: [adapter], peerId: "client-erin" as AM.PeerId });
+      await peered(repo);
       const found = await repo.find<Sheet>(hand.documentId);
       assertEquals(
         JSON.parse(JSON.stringify(found.doc())),
@@ -614,10 +694,52 @@ Deno.test(async function allTests(t) {
       // network itself -- without it the PUT asks the server to fetch a document
       // no peer has announced yet and is answered 404, which is the right answer
       // to the wrong question and made this step fail about one run in five.
-      await clientRepo.networkSubsystem.whenReady();
+      await peered(clientRepo);
       await put(jwt, `/library/table:${clientHand.documentId}`, {});
       const serverDoc = (await automerge.find<Sheet>(clientHand.documentId)).doc();
       assertEquals(JSON.parse(JSON.stringify(serverDoc.data[1])), { 0: 7 });
+      adapter.disconnect();
+    }
+
+    // A claim sent before the page's socket is up is answered 404 and keeps its grant, so the document can still arrive.
+    {
+      const claim = async (jwt: string, id: string) => {
+        const res = await app.request(`/library/${id}`, {
+          method: "PUT",
+          headers: new Headers({ "Content-Type": "application/json", Authorization: `Bearer ${jwt}` }),
+          body: "{}",
+        });
+        return { status: res.status, said: await res.text() };
+      };
+      const early = await usr("early@example.com");
+      const other = await usr("early-other@example.com");
+      const repo = new AM.Repo({ network: [], peerId: "client-early" as AM.PeerId });
+      const { documentId } = repo.create<Sheet>({
+        type: "table",
+        data: [arrayify([{ name: "z", type: "num", key: 0 }]), { 0: 8 }],
+      });
+      const [mine, theirs] = [early, other].map(({ usr_id }) => `${usr_id}/${documentId}`);
+      for (let i = 0; i < RATE_LIMIT_KEYS_MAX; i++) pendingSync.set(`ghost-${i}/doc`, 0);
+      for (const { jwt } of [other, early]) {
+        const { status, said } = await claim(jwt, `table:${documentId}`);
+        assertEquals(status, 404, said);
+      }
+      assertEquals(pendingSync.size, RATE_LIMIT_KEYS_MAX, "refused claims are kept up to a bound");
+      for (const key of pendingSync.keys()) if (key.startsWith("ghost-")) pendingSync.delete(key);
+      assert(pendingSync.has(mine), "a 404 keeps the grant that the push needs");
+
+      const adapter = new WebSocketClientAdapter(wsUrl(early.jwt), 100);
+      repo.networkSubsystem.addNetworkAdapter(adapter);
+      const arrived = () => automerge.handles[documentId]?.isReady();
+      for (let i = 0; i < 6000 && !arrived(); i++) await new Promise((r) => setTimeout(r, 5));
+      assert(arrived(), "Expected the document to arrive under the grant within 30s.");
+
+      assertEquals((await claim(early.jwt, `foo:${documentId}`)).status, 400);
+      assert(!pendingSync.has(mine), "a claim refused for another reason clears its own grant");
+      assert(pendingSync.has(theirs), "and nobody else's");
+      const landed = await claim(early.jwt, `table:${documentId}`);
+      assertEquals(landed.status, 201, landed.said);
+      assert(!pendingSync.has(mine) && !pendingSync.has(theirs), "a claimed document leaves no account a grant on it");
       adapter.disconnect();
     }
 
@@ -630,6 +752,7 @@ Deno.test(async function allTests(t) {
     ) {
       const adapter = new WebSocketClientAdapter(wsUrl(auth), 100);
       const repo = new AM.Repo({ network: [adapter], peerId: peer as AM.PeerId });
+      await peered(repo);
       const outcome = await Promise.race([
         repo.find(hand.documentId).then(() => "shared", () => "denied"),
         new Promise<string>((resolve) => setTimeout(() => resolve("timed out"), 1500)),
@@ -659,6 +782,7 @@ Deno.test(async function allTests(t) {
       // A viewer can load the document.
       const vAdapter = new WebSocketClientAdapter(wsUrl(viewer.jwt), 100);
       const vRepo = new AM.Repo({ network: [vAdapter], peerId: "client-viewer" as AM.PeerId });
+      await peered(vRepo);
       const vFound = await Promise.race([
         vRepo.find<Sheet>(hand.documentId).then(() => "shared", () => "denied"),
         new Promise<string>((resolve) => setTimeout(() => resolve("timed out"), 2000)),
@@ -748,6 +872,7 @@ Deno.test(async function allTests(t) {
       // which is why the page decodes them before comparing.
       const eAdapter = new WebSocketClientAdapter(wsUrl(editor.jwt), 100);
       const eRepo = new AM.Repo({ network: [eAdapter], peerId: "client-editor" as AM.PeerId });
+      await peered(eRepo);
       const eHandle = await eRepo.find<Sheet>(hand.documentId);
       const heard: string[][] = [];
       const receive = eAdapter.receiveMessage.bind(eAdapter);
@@ -808,6 +933,7 @@ Deno.test(async function allTests(t) {
       const { data: { token } }: { data: { token: string } } = await post(jwt, `/library/${sheet_id}/link`, {});
       const adapter = new WebSocketClientAdapter(wsUrl(token), 100);
       const repo = new AM.Repo({ network: [adapter], peerId: "client-linked" as AM.PeerId });
+      await peered(repo);
       const outcome = await Promise.race([
         repo.find<Sheet>(hand.documentId).then(() => "shared", () => "denied"),
         new Promise<string>((resolve) => setTimeout(() => resolve("timed out"), 2000)),
@@ -822,6 +948,7 @@ Deno.test(async function allTests(t) {
       await post(jwt, `/library/${sheet_id}/public`, { public: true });
       const adapter = new WebSocketClientAdapter(wsUrl(undefined), 100);
       const repo = new AM.Repo({ network: [adapter], peerId: "client-public" as AM.PeerId });
+      await peered(repo);
       const outcome = await Promise.race([
         repo.find<Sheet>(hand.documentId).then(() => "shared", () => "denied"),
         new Promise<string>((resolve) => setTimeout(() => resolve("timed out"), 2000)),
@@ -3876,6 +4003,33 @@ Deno.test(async function allTests(t) {
           args: [],
         });
         assertEquals(counted.n, NET_KEEP, "a query over a log reads every row and not its first page");
+        // A query is refused by the bytes of every log it reads, a query sheet's logs included, before it loads them.
+        const heavy = [];
+        for (const _ of [0, 1]) {
+          const { documentId } = automerge.create<Sheet>({ type: "net-hook", data: [] });
+          await put(jwt, `/library/net-hook:${documentId}`, {});
+          await sql`
+            insert into net (sheet_id, method, body)
+            select ${`net-hook:${documentId}`}, 'POST', repeat('x', ${BODY_CAP}) from generate_series(1, 33)
+          `;
+          heavy.push(`net-hook:${documentId}`);
+        }
+        const nested = automerge.create<Sheet>({
+          type: "query",
+          data: [{ lang: "sql", code: `select method from @${heavy[1]}`, args: [] }],
+        });
+        await put(jwt, `/library/query:${nested.documentId}`, {});
+        const under = await ask(jwt, `select count(*) as n from @${heavy[0]}`);
+        assertEquals(under.status, 200, under.text);
+        assertEquals(JSON.parse(under.text).data[1].n, 33, "a log under the bound is read whole");
+        const over = await ask(
+          jwt,
+          `select count(*) as n from @${heavy[0]} union all select count(*) as n from @query:${nested.documentId}`,
+        );
+        assertEquals(over.status, 413, over.text.slice(0, 400));
+        for (const part of [`${66 * BODY_CAP} bytes`, `${64 * BODY_CAP} bytes`, heavy[1]])
+          assertStringIncludes(over.text, part);
+        await sql`delete from net where sheet_id in ${sql(heavy)}`;
         // A sheet under the cap loses nothing.
         await trimNet(hookId);
         const [{ n: kept }] = await sql`select count(*)::int as n from net where sheet_id = ${hookId}`;
@@ -4028,6 +4182,22 @@ Deno.test(async function allTests(t) {
     assertEquals(meta.status, 200, "and grades as the healthy poll it is, because POLL_OK reads 2xx");
     assertEquals(meta.not_modified, true, "with the status off the wire kept beside it");
     assertEquals(meta.etag, `"v1"`, "and the validator still there for the poll after that");
+
+    // A repeat moves its row to now and keeps the row's net_id, so the trim behind it must not go by net_id.
+    const steadyId = await netFeed(jwt, { url: "https://steady.test/feed", interval: 60 });
+    const steady = () => Promise.resolve(new Response(`[{"n":1}]`));
+    await pollFeed(steadyId, steady, t);
+    await sql`
+      insert into net (sheet_id, method, body, meta, created_at)
+      select ${steadyId}, 'GET', 'down', ${sql.json({ status: 500 })}, now() - interval '1 minute'
+      from generate_series(1, ${NET_KEEP})
+    `;
+    await pollFeed(steadyId, steady, t + 120_000);
+    const [kept] = await sql`
+      select count(*)::int as n, count(*) filter (where body = '[{"n":1}]')::int as good
+      from net where sheet_id = ${steadyId}
+    `;
+    assertEquals({ ...kept }, { n: NET_KEEP, good: 1 }, "the row a healthy poll just moved to now outlives the trim");
 
     // A 304 to a request that carried no validator is a host answering a
     // question nobody asked. Folding it onto a row would be inventing one.

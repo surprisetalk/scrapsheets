@@ -600,6 +600,8 @@ const sheet = async (
   // The @sheet refs already being resolved above this call, so a query sheet
   // that reaches itself is reported as a cycle instead of blowing the stack.
   path_: string[] = [],
+  // The bytes of log text loaded so far, one count for a query and every query sheet under it.
+  logs = { bytes: 0 },
 ): Promise<Page> => {
   const [type, doc_id] = sheet_id.split(":");
   // Sheets the server computes rather than stores answer before the document
@@ -764,7 +766,33 @@ const sheet = async (
     case "net-hook":
     case "net-http":
     case "net-socket":
-    case "alert":
+    case "alert": {
+      const where = [
+        sql`(su.sheet_id,su.usr_id) = (${sheet_id},${c.get("usr_id")})`,
+        // A query over a feed reads its good runs. The log the sheet shows
+        // keeps every run, failures first among them; a query that read the
+        // failure rows too joined on an error page and emptied whatever was
+        // built on it, silently, while freshness alone knew why.
+        ...(type === "net-http" && path_.length ? [POLL_OK()] : []),
+      ];
+      // NOTE: A query is refused by the bytes of the logs it reads, measured before they load. Alternative: cap the rows of each log. A query would then answer a total over a silent slice.
+      if (path_.length) {
+        const [{ bytes }] = await sql`
+          select coalesce(sum(octet_length(n.body)), 0)::float8 as bytes
+          from sheet_usr su inner join net n using (sheet_id)
+          where ${where.reduce((all, one) => sql`${all} and ${one}`)}
+        `;
+        logs.bytes += bytes;
+        if (logs.bytes > QUERY_LOG_BYTES_MAX) {
+          bad(413, `This query reads more log text than one run is allowed.`, {
+            Expected: `at most ${QUERY_LOG_BYTES_MAX} bytes across every log in one query`,
+            Received: `${logs.bytes} bytes, the last ${bytes} of them from @${sheet_id}`,
+            Source: "the bodies of the logs this query reads, those of its query sheets included",
+            Fix: "keep fewer or smaller runs: set the feed's mode to replace, point it at a smaller answer, " +
+              "or query a smaller feed",
+          });
+        }
+      }
       return await cselect({
         cols: null,
         // Appended after body, so existing `select body from @net-hook:x` queries
@@ -778,19 +806,13 @@ const sheet = async (
         select: sql`select n.created_at, n.body, n.method,
                            n.req_headers::text, n.query_params::text, n.meta::text`,
         from: sql`from sheet_usr su inner join net n using (sheet_id)`,
-        where: [
-          sql`(su.sheet_id,su.usr_id) = (${sheet_id},${c.get("usr_id")})`,
-          // A query over a feed reads its good runs. The log the sheet shows
-          // keeps every run, failures first among them; a query that read the
-          // failure rows too joined on an error page and emptied whatever was
-          // built on it, silently, while freshness alone knew why.
-          ...(type === "net-http" && path_.length ? [POLL_OK()] : []),
-        ],
+        where,
         // Without an order the heap decides, so paging a log repeats and skips rows.
         order: sql`order by n.created_at desc, n.net_id desc`,
         limit,
         offset,
       });
+    }
     case "dashboard": {
       const { tiles } = (docData(hand, sheet_id)[0] ?? {}) as Dashboard;
       const rows = (Array.isArray(tiles) ? tiles : []).map((tile) => ({ tile: String(tile).replace(/^@/, "") }));
@@ -810,10 +832,10 @@ const sheet = async (
       } catch (err) {
         throw new HTTPException(400, { message: reason(err) });
       }
-      return await executeSql(c, code, path_);
+      return await executeSql(c, code, path_, logs);
     }
     case "query":
-      return await querify(c, (docData(hand, sheet_id)[0] ?? {}) as Query, path_);
+      return await querify(c, (docData(hand, sheet_id)[0] ?? {}) as Query, path_, logs);
     case "template":
       return bad(400, `A template is a listing, not a sheet with rows.`, {
         Expected: "a readable sheet",
@@ -857,6 +879,7 @@ const executeSql = async (
   c: Context,
   sqlCode: string,
   path_: string[] = [],
+  logs = { bytes: 0 },
 ): Promise<Page> => {
   // A check that fires on the query itself is the author's problem: 400. One
   // that came out of loading a sheet already carries its own status -- 403 for a
@@ -896,7 +919,7 @@ const executeSql = async (
     // per sheet: the route alone would say "POST /query" about nothing.
     fetch: (sheet_id: string) =>
       // One past the cap, so onLoad refuses a longer log rather than answer over a slice.
-      sheet(c, sheet_id, { limit: String(MAX_QUERY_ROWS + 1) }, [...path_, sheet_id])
+      sheet(c, sheet_id, { limit: String(MAX_QUERY_ROWS + 1) }, [...path_, sheet_id], logs)
         .then(async (r) => {
           // A codex ref is audited under its codex sheet, the id its members read the log by.
           await record(codexRef(sheet_id)?.sheet_id ?? sheet_id, c.get("usr_id"), "query", c.get("via") ?? "jwt");
@@ -1103,6 +1126,7 @@ const querify = async (
   c: Context,
   { lang, code }: Query,
   path_: string[] = [],
+  logs = { bytes: 0 },
 ): Promise<Page> => {
   if (lang !== "sql") {
     bad(400, `A query sheet is SQL.`, {
@@ -1120,7 +1144,7 @@ const querify = async (
       Fix: `set code to a statement, such as select * from @table:countries`,
     });
   }
-  return await executeSql(c, code, path_);
+  return await executeSql(c, code, path_, logs);
 };
 
 export const createJwt = async (usr_id: string) =>
@@ -1585,7 +1609,9 @@ const invalidateSync = (documentId: string): void => {
 // hookBuckets, netDue and hostDue are exported.
 export const pendingSync = new Map<string, number>();
 const grantSync = (usr_id: string, documentId: string): void => {
+  pendingSync.delete(`${usr_id}/${documentId}`);
   pendingSync.set(`${usr_id}/${documentId}`, Date.now() + 30_000);
+  bound(pendingSync, RATE_LIMIT_KEYS_MAX);
   invalidateSync(documentId);
 };
 
@@ -1757,6 +1783,11 @@ app.get(
       shim.emit("close");
       shim = undefined;
     };
+    const refuse = (message: string) => {
+      console.error(`/library/sync (usr ${auth.usr_id}): ${message}`);
+      shim?.send(AM.cbor.encode({ type: "error", senderId: SERVER_PEER_ID, message }));
+      shim?.close();
+    };
     return {
       onOpen(_event, ws) {
         if (ws.raw) ws.raw.binaryType = "arraybuffer";
@@ -1787,10 +1818,23 @@ app.get(
             shim.emit("message", data);
             return;
           }
-          if (!joined && msg?.type === "join" && msg.senderId) {
-            joined = msg.senderId as AM.PeerId;
+          // One socket is one peer. The adapter gives a peer id to whichever socket joined under it last, so a second join, or a join under the id of another account's open socket, would be sent that peer's documents. Text only: a list of one id is the same key to the adapter.
+          if (!joined) {
+            if (msg?.type !== "join" || typeof msg.senderId !== "string" || !msg.senderId) {
+              refuse(
+                `The first frame of a sync socket is a join that names its peer id as text. Reconnect and send one.`,
+              );
+              return;
+            }
+            const peerId = msg.senderId as AM.PeerId;
+            const holder = peerUserMap.get(peerId)?.auth;
+            if (holder && (holder.usr_id !== auth.usr_id || holder.share !== auth.share)) {
+              refuse(`Another account is connected under this peer id. Reconnect under a new random peer id.`);
+              return;
+            }
+            joined = peerId;
             peerUserMap.set(joined, { auth, shim });
-          }
+          } else if (msg?.senderId !== joined) { return; }
           // A frame is untrusted CBOR: a number or a map here would throw inside
           // syncRole, and a rejected link in `queue` ends every later frame.
           if (msg?.documentId !== undefined && typeof msg.documentId !== "string") {
@@ -2959,18 +3003,16 @@ const HOOK_SKEW = 300;
 // log, not on the data: a sheet that must keep everything should write to a
 // table, which is never trimmed.
 export const NET_KEEP = 1_000;
+const QUERY_LOG_BYTES_MAX = 64 * BODY_CAP; // a loaded body costs a few times its bytes in heap
 
-// Deletes the rows past the cap for one sheet. The identity column is
-// monotonic, so "the newest NET_KEEP" is exactly "net_id at or above the
-// smallest of the newest NET_KEEP", and a sheet under the cap matches nothing.
+// Deletes the rows past the cap for one sheet. By created_at first: a repeat
+// moves an older row to now and keeps its net_id.
 export const trimNet = async (sheet_id: string): Promise<void> => {
   await sql`
     delete from net
     where sheet_id = ${sheet_id}
-      and net_id < (
-        select min(net_id) from (
-          select net_id from net where sheet_id = ${sheet_id} order by net_id desc limit ${NET_KEEP}
-        ) keep
+      and net_id not in (
+        select net_id from net where sheet_id = ${sheet_id} order by created_at desc, net_id desc limit ${NET_KEEP}
       )
   `.catch((err: unknown) => console.error(`net retention ${sheet_id}:`, err));
 };
@@ -5997,7 +6039,11 @@ export const pollNetSheet = async (
 };
 
 export const pollNetOnce = async (fetcher = safeFetch, now = Date.now()): Promise<void> => {
-  const sheets = await sql`select sheet_id, doc_id from sheet where type = 'net-http'`;
+  // Oldest run first, which the stable sort below keeps between equal due times: feeds held back on one host all share its holdoff.
+  const sheets = await sql`
+    select sheet_id, doc_id from sheet s where type = 'net-http'
+    order by (select max(created_at) from net n where n.sheet_id = s.sheet_id) nulls first
+  `;
   // The longest overdue first, or slow sheets at the front of the table spend every cycle's budget.
   sheets.sort((a: { sheet_id: string }, b: { sheet_id: string }) =>
     (netDue.get(a.sheet_id) ?? 0) - (netDue.get(b.sheet_id) ?? 0)
@@ -7944,11 +7990,13 @@ app.put("/library/:id", async (c) => {
   // Verify the automerge document exists. The doc may live only on the caller's
   // client, so grant sync access for the fetch window.
   grantSync(usr_id, doc_id);
+  let arriving = false;
   try {
     const row_0 = await automerge
       .find<{ data: Table }>(doc_id as AnyDocumentId)
       .then((hand) => numbered(hand.doc()?.data?.[0] ?? {}) as Table[0])
       .catch(() => {
+        arriving = true;
         bad(404, `The document behind that sheet never arrived.`, {
           Expected: `automerge document ${doc_id} to be reachable`,
           Received: "none",
@@ -7974,6 +8022,14 @@ app.put("/library/:id", async (c) => {
       )
       insert into sheet_usr (sheet_id, usr_id, role) select sheet_id, created_by, 'owner' from s
     `.catch((err: { code?: string; constraint_name?: string }) => {
+      if (err.code === "23505") {
+        bad(409, `That document was claimed while this claim ran.`, {
+          Expected: "a document no sheet holds",
+          Received: "a sheet that took it during this request",
+          Source: "the unique keys on sheet",
+          Fix: "send the claim again: it answers 200 if the sheet is yours",
+        });
+      }
       if (err.code !== "23514" || err.constraint_name !== "sheet_type_check") throw err;
       bad(400, `That is not a type of sheet.`, {
         Expected: "a type that the check on sheet.type takes, e.g. table",
@@ -7982,12 +8038,17 @@ app.put("/library/:id", async (c) => {
         Fix: `claim it as table:${doc_id}, or under the type its document holds`,
       });
     });
+    // Claimed, sheet_usr answers for every account. An account whose own claim
+    // of this document got a 404 still holds a grant, which would make it
+    // "owner" of this account's sheet for the rest of its 30 seconds.
+    for (const key of pendingSync.keys()) if (key.endsWith(`/${doc_id}`)) pendingSync.delete(key);
   } finally {
-    // Claimed, the sheet_usr row answers for this account, and a grant left
-    // standing would answer "owner" over a downgrade for the rest of its 30
-    // seconds. Refused, this account was never the owner.
-    pendingSync.delete(`${usr_id}/${doc_id}`);
-    invalidateSync(doc_id);
+    // A 404 keeps the grant for its 30 seconds: the client's push lands in that
+    // window, and the retry finds the document.
+    if (!arriving) {
+      pendingSync.delete(`${usr_id}/${doc_id}`);
+      invalidateSync(doc_id);
+    }
   }
 
   return c.json(null, 201);
@@ -10231,7 +10292,8 @@ const checkCodexDsn = async (dsn: string, sheet_id: string): Promise<void> => {
   })();
   if (dialled.length !== 1 || dialled[0] !== ext.hostname) {
     bad(400, `The driver does not read one host out of that connection string.`, {
-      Expected: "one hostname or IPv4 address, with any @ # , ? / in the password percent-encoded",
+      Expected:
+        "one hostname or IPv4 address, with any % @ # , ? / in the password percent-encoded, and no target_session_attrs the driver does not take",
       Received: `${show(ext.hostname)} to a URL reader, and ${
         dialled.length ? "something else" : "nothing"
       } to the driver`,
