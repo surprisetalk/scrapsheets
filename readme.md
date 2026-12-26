@@ -122,15 +122,22 @@ issue here.
 - NOTE: `package.json` holds only npm `overrides`:
 
   ```json
-  { "react-native-fs": "npm:empty-npm-package@1.0.0", "glob": "14.0.6", "uuid": "11.1.1", "parse5": "8.1.1" }
+  {
+    "react-native-fs": "npm:empty-npm-package@1.0.0",
+    "glob": "14.0.6",
+    "uuid": "11.1.1",
+    "parse5": "8.1.1",
+    "domutils": "4.1.2"
+  }
   ```
 
   alasql's optional `react-native-fs` pulled in react-native, shell-quote and image-size, and nothing in Deno loads
   them. rimraf 5 under the automerge nodefs adapter calls only `glob` and `globSync`, and glob 14 keeps both.
   automerge-repo calls only uuid's `v4`. jsdom 26, which only the tests load, asks for parse5 7, whose fix for
-  GHSA-wp8c-jm64-5g84 is in 8.1.1. `deno.json` sets `nodeModulesDir: "none"`, because a `package.json` alone makes Deno
-  want a `node_modules`. Alternative: `deno audit --ignore` for each advisory, with a reason. It keeps the vulnerable
-  code in the lock, and each ignore is a promise that someone has to check again on every bump.
+  GHSA-wp8c-jm64-5g84 is in 8.1.1. linkedom, which reads the HTML feeds, asks for domutils 3 and 4, whose fixes are in
+  4.1; its htmlparser2 takes only `getFeed` from it. `deno.json` sets `nodeModulesDir: "none"`, because a `package.json`
+  alone makes Deno want a `node_modules`. Alternative: `deno audit --ignore` for each advisory, with a reason. It keeps
+  the vulnerable code in the lock, and each ignore is a promise that someone has to check again on every bump.
 
 - NOTE: The API runs on pc at `sheets-api.scrap.land`, through the Cloudflare tunnel to pc's `scrapsheets` unit. The
   tunnel needs a Cloudflare-proxied name, and the free certificate covers one label under `scrap.land`. So the API left
