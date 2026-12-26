@@ -579,11 +579,11 @@ export const sheets = (alasql, shelf, find, heads, codex) => {
     // column selectTypes declines carries no type, and the caller decides what
     // that means: "text" for a referenced sheet above, the query document's own
     // declared cols in src/index.html.
-    const typed = selectTypes(query, nameToType);
+    const types = new Map(Object.entries({ ...nameToType, ...selectTypes(query, nameToType) }));
     return {
       ...answer,
       known,
-      columns: answer.columns.map((c) => ({ ...c, type: typed[c.columnid] ?? nameToType[c.columnid] })),
+      columns: answer.columns.map((c) => ({ ...c, type: types.get(c.columnid) })),
     };
   };
 
@@ -603,8 +603,8 @@ export const rememberedTypes = (imports, cols) => {
   const remembered = imports?.[importKey(cols.map((col) => col.name))] ?? {};
   return cols.map((col) => ({
     name: col.name,
-    type: remembered[col.name] ?? col.type,
-    remembered: col.name in remembered,
+    type: Object.hasOwn(remembered, col.name) ? remembered[col.name] : col.type,
+    remembered: Object.hasOwn(remembered, col.name),
   }));
 };
 

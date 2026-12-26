@@ -800,7 +800,8 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   columns: `tableHome` (position in `data[0]`) or `queryHome` (under `view`, by name), picked by `arrangeable`.
   `viewDecoder` reads it; `arrange` writes the diff against `sheet.storedView`, outside undo. Typed fields reach the
   document when the panel closes; selects write on click. An unreadable field is no arrangement, never an error.
-  `pruneView` is table only. `colViewFields` is `D.map8` plus `andThen` for `shade`.
+  `followColumns` is table only: it drops the arrangement of a column that went and reads that of one that came back.
+  `colViewFields` is `D.map8` plus `andThen` for `shade`.
 - `arrangeDoc` writes the document first and the browser store last, and never drops a batch. When the document cannot
   hold the arrangement (bundled, or the server refused a write), `Views` keeps it under `scrapsheets-views`, held by
   `col.key`, merged back in `selectDoc` through `foldView` / `mergeView`. A `sync` frame covering the written head calls
@@ -814,8 +815,8 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 - `cellValue` is the one door from typed text to a data cell: a `Multi` splits on commas, trims and drops empties, blank
   is null, every other type is the text. `cellRefusal` names a bad pick, and nothing is written. The data-cell
   `SheetWrite`, clear, paste and find/replace go through both; fill-down repeats the raw array; `cleanable` hides the
-  cleaning verbs on a `Multi` column. `ClipboardCopy` copies a null cell as empty text, and `editSeed` opens a blank
-  `Multi` cell's editor empty.
+  cleaning verbs on a `Multi` column. `ClipboardCopy` copies a null cell as empty text, and `filledText` opens a blank
+  cell's editor empty and sorts it first.
 - Money: `Money String` draws `EUR 1,234.50`, sign first (`-EUR 12.00`), through `currency`, which `usd` shares. The
   places are the code's minor unit through `minorDigits` (`JPY 1,234`, `KWD 1.500`); a `decimals` setting wins. It is in
   `numericColumn`, the stats row and `columnTotal`. The type row takes `money:EUR` through `knownTypeName`, as it takes
@@ -1038,8 +1039,8 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 
 - Installable: `src/manifest.webmanifest` names `src/icon.svg`; both are in `src/_redirects`.
 - Offline: `src/sw.js`, registered by `navigator.serviceWorker?.register("/sw.js")`; a refusal logs. Same-origin GETs go
-  network first, cache second. `SHELL` is every `_redirects` path plus `/`, keyed by pathname. Nothing cross-origin is
-  answered. Only the shell works offline.
+  network first, cache second, and a network silent for ten seconds counts as gone where a copy is cached. `SHELL` is
+  every `_redirects` path plus `/`, keyed by pathname. Nothing cross-origin is answered. Only the shell works offline.
 - Accessibility: `viewModal` takes a label and sets `role="dialog"`, `aria-modal`, `aria-label`. One is up at a time:
   `closeModals` clears the palette, the shortcut sheet, the history and a held rename or delete, and closes settings
   through `SettingsClose`, so `#settings` leaves the URL; `UrlChange` onto `#settings` clears the other four, and one

@@ -411,6 +411,8 @@
           if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
             return;
           }
+          // Text selected on the page is the copy asked for.
+          if (document.getSelection()?.toString()) return;
           // The actual copy is triggered via port, so we just let Elm know
           if (app.ports.requestCopy) {
             e.preventDefault();

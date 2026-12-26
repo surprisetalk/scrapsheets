@@ -41,17 +41,26 @@ const SHELL = [
 /** What the page hears back, read and written under `path`. */
 const answer = async (request, path) => {
   const cache = await caches.open(CACHE);
-  let res;
+  const held = await cache.match(path);
+  let res, timer;
   try {
-    res = await fetch(request);
+    // Bounded only when a copy is there to answer with: with none, giving up early answers nothing.
+    // NOTE: Race a timer and leave the request running. Alternative: an abort signal. It frees the connection, but
+    // options on a navigation's request change its mode, and some browsers refuse them, which would serve the
+    // cached shell on every open.
+    res = await Promise.race([
+      fetch(request),
+      new Promise((_, reject) => timer = held && setTimeout(reject, 10_000)),
+    ]);
   } catch (err) {
-    const held = await cache.match(path);
     if (held) return held;
     throw new Error(
       `Expected ${request.url} from the network or from the ${CACHE} cache, received neither: ` +
         `${err?.message ?? err}. Source: the service worker, offline. ` +
         `Fix: open the app once with a network so the shell is cached.`,
     );
+  } finally {
+    clearTimeout(timer);
   }
   // Only a good answer. A 404 or a 502 is the network's own word and belongs to
   // the caller; caching it would hand it back offline in place of the copy that

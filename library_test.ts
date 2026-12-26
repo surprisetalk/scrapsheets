@@ -694,6 +694,28 @@ Deno.test("a chart sheet draws one bar per row and offers both ways to save it",
     "svg,png",
     "a chart should offer both ways to save it",
   );
+
+  // Mixed signs on one label: the axis spans the stack's peak of 100 and not its sum of 10, so every bar is on the plot.
+  app.ports.docQueried.send({
+    id: "chart:burn-by-department",
+    data: [
+      [
+        { key: "x", name: "x", type: "text" },
+        { key: "series", name: "series", type: "text" },
+        { key: "y", name: "y", type: "num" },
+      ],
+      { x: "May", series: "revenue", y: 100 },
+      { x: "May", series: "cost", y: -90 },
+    ],
+  });
+  await settle();
+  const spans = all("svg rect[width]").map((r) => ["y", "height"].map((name) => Number(r.getAttribute(name))))
+    .filter(([, height]) => height > 20);
+  assertEquals(spans.length, 2, "one bar per series");
+  assert(
+    spans.every(([y, height]) => y >= 0 && y + height <= 300),
+    `every bar should sit inside the picture, got ${JSON.stringify(spans)}`,
+  );
 });
 
 // A box is the one kind whose rows are not points: five numbers per x, already
@@ -728,7 +750,7 @@ Deno.test("a box chart draws a box and its whiskers at each x", async () => {
 // column's extent and the right labels are the second's, which is the whole
 // point -- on one scale the second series would be a flat line along the bottom.
 Deno.test("a chart with a second column draws a second scale on the right", async () => {
-  const { app, all, settle } = await boot("http://localhost/chart:pair-ratio-z");
+  const { app, all, settle, type_ } = await boot("http://localhost/chart:pair-ratio-z");
   app.ports.docQueried.send({
     id: "chart:pair-ratio-z",
     data: [
@@ -758,6 +780,31 @@ Deno.test("a chart with a second column draws a second scale on the right", asyn
   // A mark the chart's own document carries, placed on the day axis.
   assertEquals(all("svg line[stroke-dasharray]").length, 1, "the bundled chart's annotation is drawn as one rule");
   assert(labels.includes("earnings"), `expected the mark's label, received ${labels.join(",")}`);
+
+  // The marks box keeps the space and the newline a second word or mark starts with.
+  const marks = () => all("textarea")[0] as unknown as El & { value: string };
+  app.ports.changeDoc.subscribe(({ id, data }: { id: string; data: { value: unknown }[] }) =>
+    app.ports.docChanged.send({
+      id,
+      data: {
+        doc: {
+          type: "chart",
+          data: [{
+            ...(shelf as Record<string, { doc: { data?: object[] } }>)[id].doc.data![0],
+            annotations: data[0].value,
+          }],
+        },
+        handle: null,
+        patchInfo: null,
+        patches: [],
+      },
+    })
+  );
+  const was = marks().value;
+  for (const typed of ["2026-01-02 ", "2026-01-02 dip\n", was]) {
+    await type_(marks(), typed);
+    assertEquals(marks().value, typed);
+  }
 
   // A row with only one of the two numbers still has a place on the one axis both scales share.
   const dashed = async (rows: [string, number | null, number | null][]) => {
@@ -797,7 +844,7 @@ Deno.test("a chart with a second column draws a second scale on the right", asyn
 });
 
 Deno.test("a dashboard lays its tiles out as embeds of the sheets it names", async () => {
-  const { app, all, settle } = await boot("http://localhost/dashboard:budget-watch");
+  const { app, all, settle, type_ } = await boot("http://localhost/dashboard:budget-watch");
   const srcs = all("iframe").map((f) => f.getAttribute("src"));
   assertEquals(
     srcs,
@@ -814,6 +861,28 @@ Deno.test("a dashboard lays its tiles out as embeds of the sheets it names", asy
     srcs,
     "a tile typed without its @ names the same sheet",
   );
+
+  // The tiles box keeps the newline the next tile starts on, and another dashboard gets a box of its own.
+  const box = () => all("textarea")[0] as unknown as El & { value: string };
+  const written: { id: string; value: unknown }[] = [];
+  app.ports.changeDoc.subscribe(({ id, data }: { id: string; data: { value: unknown }[] }) => {
+    written.push({ id, value: data[0].value });
+    const doc = { type: "dashboard", data: [{ tiles: data[0].value }] };
+    app.ports.docChanged.send({ id, data: { doc, handle: null, patchInfo: null, patches: [] } });
+  });
+  for (const typed of ["@chart:a", "@chart:a\n", "@chart:a\n@chart:b"]) {
+    await type_(box(), typed);
+    assertEquals(box().value, typed);
+  }
+  assertEquals(written.at(-1), { id: "dashboard:typed", value: ["@chart:a", "@chart:b"] });
+  app.ports.docSelected.send({
+    id: "dashboard:other",
+    data: { doc: { type: "dashboard", data: [{ tiles: ["@chart:c"] }] } },
+  });
+  await settle();
+  assertEquals(box().value, "@chart:c", "what was typed into the last dashboard is not shown on this one");
+  await type_(box(), "@chart:c\n");
+  assertEquals(written.at(-1), { id: "dashboard:other", value: ["@chart:c"] });
 });
 
 Deno.test("Ctrl+/ opens the shortcut sheet and Escape closes it", async () => {
@@ -1776,6 +1845,8 @@ Deno.test("a remembered header lays its types over the server's guesses", () => 
     ["num", "text"],
     "no memory keeps the guess",
   );
+  const inherited = { name: "constructor", type: "text", remembered: false };
+  assertEquals(rememberedTypes({}, [inherited]), [inherited], "a name every object inherits is not a memory");
 });
 
 Deno.test("a proposed column check is graded over every row by the server's engine", () => {
@@ -2583,6 +2654,12 @@ Deno.test("a query result carries the type its select list produced, not its nam
       doubled: undefined,
     },
   );
+
+  // A name every object inherits still reads its own sheet's type.
+  const races = { data: [[{ name: "constructor", type: "text", key: "0" }], { "0": "AMG" }] };
+  const raced = await sheets(alasql, () => ({ "table:f1": { doc: races } }), () => Promise.resolve(undefined))
+    .runSql("select * from @table:f1", { "": null });
+  assertEquals(raced.columns.map((c: { type?: unknown }) => c.type), ["text"]);
 
   // count answers an int whatever it counts. sum and avg answer whatever their
   // argument is, so the money column stays money and the ratio stays a number.

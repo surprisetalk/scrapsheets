@@ -57,6 +57,7 @@ port module Main exposing
     , expandSelection
     , fillSeries
     , filterAndSortIndexed
+    , followColumns
     , followIds
     , followScroll
     , formatNumber
@@ -87,7 +88,6 @@ port module Main exposing
     , peersFrom
     , peersMax
     , pinLeft
-    , pruneView
     , queryHome
     , rect
     , rectToIndices
@@ -129,6 +129,7 @@ import File exposing (File)
 import Html as H exposing (Html, text)
 import Html.Attributes as A
 import Html.Events as A
+import Html.Keyed as Keyed
 import Html.Style as S
 import Http
 import Json.Decode as D
@@ -223,6 +224,14 @@ cellText key row =
     Dict.get key row |> Maybe.andThen (D.decodeValue string >> Result.toMaybe) |> Maybe.withDefault ""
 
 
+{-| A cell's text, and nothing for a blank one: `NULL` is how a null draws, and
+never a word to sort by or to write back.
+-}
+filledText : String -> Row -> String
+filledText key row =
+    iif (blankCell key row) "" (cellText key row)
+
+
 compareBySort : List ( String, SortOrder ) -> ( Int, Row ) -> ( Int, Row ) -> Order
 compareBySort keys ( _, r1 ) ( _, r2 ) =
     case keys of
@@ -232,7 +241,7 @@ compareBySort keys ( _, r1 ) ( _, r2 ) =
         ( key, order ) :: rest ->
             let
                 ( v1, v2 ) =
-                    ( cellText key r1, cellText key r2 )
+                    ( filledText key r1, filledText key r2 )
 
                 -- Blanks, then numbers, then text. Comparing a number with text as
                 -- text is a cycle: 9 < 10 < "1a" < 9.
@@ -1234,6 +1243,10 @@ type alias Model =
     , tutorial : Maybe Int
     , embed : Bool
 
+    -- The url's query without `q`, a share link's token among it: what a search
+    -- puts back when it rewrites the query.
+    , params : List String
+
     -- The page's own clock, in epoch milliseconds: taken at boot and again
     -- whenever a snooze is set. Nothing renders it -- it is only ever compared
     -- with a timestamp the document holds, which is a question no pure view can
@@ -1798,7 +1811,7 @@ colViewDecoder =
     -- The key `colDecoder` will give this column, not the one written on it.
     -- They differ: a column whose name is a JSON number falls back to a key
     -- of "" there and read as "1" here, so the arrangement was stored under
-    -- a key the rendered table never used and `pruneView` then deleted it.
+    -- a key the rendered table never used and `followColumns` then dropped it.
     D.map .key colDecoder |> D.andThen colViewFields
 
 
@@ -1851,18 +1864,20 @@ viewOf cols =
     }
 
 
-{-| Drop the arrangement of every column the document no longer has.
+{-| The arrangement follows the columns: dropped for every column the document no
+longer has, and read off `stored`, the arrangement the document carries, for
+every column it has gained.
 
 An arrangement belongs to a column, so it goes when the column does. Kept, it
-came back wrong twice: an undo restored the sort rank the column had when it was
-deleted, colliding with a rank written since; and `freshColKey` can hand a new
-column the key of the last one deleted, so deleting the last column and adding one
-inherited its hidden flag and its sort.
+came back wrong: `freshColKey` can hand a new column the key of the last one
+deleted, so deleting the last column and adding one inherited its hidden flag and
+its sort. And it comes back with the column, which is what an undone delete puts
+in the document.
 
 Runs where the document is re-read rather than where a column is deleted, so a
-collaborator's delete is pruned too. It only ever removes, so it cannot overwrite
-a filter somebody is in the middle of typing -- which is why the arrangement is
-otherwise read on open and not on every change.
+collaborator's delete counts too. It leaves every column that stays as it is on
+screen, so it cannot overwrite a filter somebody is in the middle of typing --
+which is why the arrangement is otherwise read on open and not on every change.
 
 A table only. A query's columns are whatever its last run returned, and they
 come and go on every keystroke while its SQL is being edited -- pruning there
@@ -1872,27 +1887,58 @@ is written for a column the query no longer returns anyway, because
 does.
 
 -}
-pruneView : Result String Doc -> Sheet -> Sheet
-pruneView doc sheet =
+followColumns : SheetView -> Result String Doc -> Sheet -> Sheet
+followColumns stored doc sheet =
     case doc of
         Ok (Tab tbl) ->
             let
-                live =
-                    tbl.cols |> Array.toList |> List.map .key |> Set.fromList
+                keysOf cols =
+                    cols |> Array.toList |> List.map .key |> Set.fromList
 
-                keep arrangement =
-                    { hidden = Set.filter (\key -> Set.member key live) arrangement.hidden
-                    , pinned = Set.filter (\key -> Set.member key live) arrangement.pinned
-                    , sort = List.filter (\( key, _ ) -> Set.member key live) arrangement.sort
-                    , filters = Dict.filter (\key _ -> Set.member key live) arrangement.filters
-                    , widths = Dict.filter (\key _ -> Set.member key live) arrangement.widths
-                    , decimals = Dict.filter (\key _ -> Set.member key live) arrangement.decimals
-                    , formats = Dict.filter (\key _ -> Set.member key live) arrangement.formats
-                    , shades = Dict.filter (\key _ -> Set.member key live) arrangement.shades
+                live =
+                    keysOf tbl.cols
+
+                gained =
+                    case sheet.doc of
+                        Ok (Tab was) ->
+                            Set.diff live (keysOf was.cols)
+
+                        _ ->
+                            Set.empty
+
+                ranks =
+                    stored.sort |> List.indexedMap (\i ( key, _ ) -> ( key, i )) |> Dict.fromList
+
+                sortOf sort =
+                    case List.filter (\( key, _ ) -> Set.member key gained) stored.sort of
+                        [] ->
+                            sort
+
+                        back ->
+                            List.sortBy (\( key, _ ) -> Dict.get key ranks |> Maybe.withDefault (Dict.size ranks)) (sort ++ back)
+
+                carry arrangement =
+                    let
+                        set field =
+                            Set.union (Set.intersect (field arrangement) live) (Set.intersect (field stored) gained)
+
+                        dict field =
+                            Dict.union
+                                (Dict.filter (\key _ -> Set.member key live) (field arrangement))
+                                (Dict.filter (\key _ -> Set.member key gained) (field stored))
+                    in
+                    { hidden = set .hidden
+                    , pinned = set .pinned
+                    , sort = arrangement.sort |> List.filter (\( key, _ ) -> Set.member key live) |> sortOf
+                    , filters = dict .filters
+                    , widths = dict .widths
+                    , decimals = dict .decimals
+                    , formats = dict .formats
+                    , shades = dict .shades
                     }
 
                 onScreen =
-                    keep (onScreenView sheet)
+                    carry (onScreenView sheet)
             in
             { sheet
                 | hidden = onScreen.hidden
@@ -1903,7 +1949,7 @@ pruneView doc sheet =
                 , decimals = onScreen.decimals
                 , formats = onScreen.formats
                 , shades = onScreen.shades
-                , storedView = keep sheet.storedView
+                , storedView = carry sheet.storedView
             }
 
         _ ->
@@ -3236,20 +3282,6 @@ cellValue col text =
             E.string text
 
 
-{-| What the editor opens with. A blank multi cell opens empty: `NULL` is how a
-blank draws, and no option lists it, so leaving the cell unchanged would be
-refused.
--}
-editSeed : Col -> Row -> String
-editSeed col row =
-    case col.typ of
-        Multi _ ->
-            iif (blankCell col.key row) "" (cellText col.key row)
-
-        _ ->
-            cellText col.key row
-
-
 {-| Why a typed cell cannot be stored in this column, if it cannot: a pick
 outside the multi column's options, or one named twice.
 -}
@@ -3383,6 +3415,7 @@ init flags url nav =
                 , importing = Nothing
                 , showSettings = False
                 , embed = False
+                , params = []
                 , share = emptyShare
                 , showShortcuts = False
                 , palette = Nothing
@@ -3403,6 +3436,9 @@ route url model =
         showSettings =
             url.fragment == Just "settings"
 
+        params =
+            url.query |> Maybe.map (String.split "&") |> Maybe.withDefault []
+
         baseModel =
             url
                 |> UrlP.parse
@@ -3420,7 +3456,8 @@ route url model =
     -- rather than threaded through the path parser that also carries ?q=.
     { baseModel
         | showSettings = showSettings
-        , embed = url.query |> Maybe.map (String.split "&" >> List.any (\p -> p == "embed" || String.startsWith "embed=" p)) |> Maybe.withDefault False
+        , embed = List.any (\p -> p == "embed" || String.startsWith "embed=" p) params
+        , params = List.filter (\p -> p /= "" && not (String.startsWith "q=" p)) params
     }
 
 
@@ -4207,19 +4244,21 @@ update msg ({ sheet, auth } as model) =
                         let
                             parsedDoc =
                                 data.data.doc |> D.decodeValue docDecoder |> Result.mapError D.errorToString
+
+                            followed =
+                                followColumns (data.data.doc |> D.decodeValue viewDecoder |> Result.withDefault emptyView) parsedDoc sheet
                         in
                         { model
                             | sheet =
-                                pruneView parsedDoc
-                                    { sheet
-                                        | doc = parsedDoc
-                                        , stats = Result.andThen computeStats parsedDoc
-                                        , lineage =
-                                            data.data.doc
-                                                |> D.decodeValue (D.field "forked_from" D.string)
-                                                |> Result.toMaybe
-                                        , promotable = isPromotable data.data.doc
-                                    }
+                                { followed
+                                    | doc = parsedDoc
+                                    , stats = Result.andThen computeStats parsedDoc
+                                    , lineage =
+                                        data.data.doc
+                                            |> D.decodeValue (D.field "forked_from" D.string)
+                                            |> Result.toMaybe
+                                    , promotable = isPromotable data.data.doc
+                                }
                         }
             , Cmd.none
             )
@@ -4771,10 +4810,8 @@ update msg ({ sheet, auth } as model) =
             ( model, shareAction { shareAsk | id = model.id, action = "hook" } )
 
         SettingsClose ->
-            -- model.id, not model.sheet.id: the second is set when the
-            -- document loads, so closing the panel before it has would
-            -- navigate back to the sheet you just left.
-            ( { model | showSettings = False }, Nav.replaceUrl model.nav ("/" ++ model.id) )
+            -- The fragment alone: the path and the query stay as they are.
+            ( { model | showSettings = False }, Nav.replaceUrl model.nav "#" )
 
         ShortcutsToggle show ->
             -- Neither this nor the palette opens over the import preview, the
@@ -5064,7 +5101,7 @@ update msg ({ sheet, auth } as model) =
                             sheet
               }
             , Cmd.batch
-                [ Nav.replaceUrl model.nav ("?q=" ++ Url.percentEncode x)
+                [ Nav.replaceUrl model.nav ("?" ++ String.join "&" (("q=" ++ Url.percentEncode x) :: model.params))
                 , case sheet.doc of
                     Ok (Query query) ->
                         queryDoc (Idd sheet.id { lang = query.lang, code = query.code, cols = query.cols })
@@ -5292,12 +5329,10 @@ update msg ({ sheet, auth } as model) =
                     openEditor
 
                 Ok (Tab table) ->
-                    case Array.get sheet.hover.x table.cols |> Maybe.map .typ of
-                        Just Boolean ->
-                            ( model, Cmd.none )
-
-                        _ ->
-                            openEditor
+                    -- The stats row is computed, and a boolean cell is its checkbox.
+                    iif (sheet.hover.y < -1 || (sheet.hover.y >= 1 && (Array.get sheet.hover.x table.cols |> Maybe.map .typ) == Just Boolean))
+                        ( model, Cmd.none )
+                        openEditor
 
                 Ok _ ->
                     ( { model | error = computedCell }, Cmd.none )
@@ -5614,6 +5649,7 @@ update msg ({ sheet, auth } as model) =
                                                 (\( dispIdx, ( _, row ) ) ->
                                                     tbl.cols
                                                         |> Array.toIndexedList
+                                                        |> List.filter (\( _, col ) -> not (Set.member col.key sheet.hidden))
                                                         |> List.filterMap
                                                             (\( colIdx, col ) ->
                                                                 let
@@ -5971,15 +6007,15 @@ update msg ({ sheet, auth } as model) =
             ( { model | auth = { auth | state = newState, email = email, password = "" } }, Cmd.none )
 
         ClipboardCopy ->
-            case sheet.doc of
-                Ok (Tab tbl) ->
+            case resolveTable model of
+                Ok tbl ->
                     let
                         sel =
                             normalizeRect sheet.select
 
                         -- Extract selected cells as 2D list of strings (map display rows to document rows)
                         rows =
-                            List.range sel.a.y sel.b.y
+                            List.range (max 1 sel.a.y) sel.b.y
                                 |> List.map
                                     (\y ->
                                         List.range sel.a.x sel.b.x
@@ -6000,9 +6036,9 @@ update msg ({ sheet, auth } as model) =
                         tsv =
                             serializeToTsv rows
                     in
-                    ( model, copyToClipboard tsv )
+                    ( model, iif (List.isEmpty rows) Cmd.none (copyToClipboard tsv) )
 
-                _ ->
+                Err _ ->
                     ( model, Cmd.none )
 
         ClipboardPaste text ->
@@ -6534,7 +6570,13 @@ updateDocMsg edit ({ sheet } as model) =
                                                         )
                                             )
                             in
-                            ( colPatches ++ rowPatches, backColPatches ++ backRowPatches )
+                            ( colPatches ++ rowPatches
+                            , backColPatches
+                                ++ backRowPatches
+                                ++ List.concatMap
+                                    (\i -> viewPatches (\_ -> tableHome i) (Array.slice i (i + 1) table.cols) emptyView (onScreenView sheet))
+                                    indices
+                            )
 
                         SheetFillDown r ->
                             let
@@ -6572,7 +6614,7 @@ updateDocMsg edit ({ sheet } as model) =
                                                                     |> List.map
                                                                         (\docY ->
                                                                             Array.get (docY - 1) table.rows
-                                                                                |> Maybe.map (\row -> iif (blankCell col.key row) "" (cellText col.key row))
+                                                                                |> Maybe.map (filledText col.key)
                                                                                 |> Maybe.withDefault ""
                                                                         )
 
@@ -7173,7 +7215,7 @@ updateKeyDown event ({ sheet } as model) =
                             ( Just c, Just r ) ->
                                 let
                                     val =
-                                        editSeed c r
+                                        filledText c.key r
                                 in
                                 ( { model | sheet = { sheet | write = Just val } }
                                 , Task.attempt (always NoOp) (Dom.focus "new-cell")
@@ -7731,8 +7773,8 @@ viewModal label closeMsg content =
         ]
 
 
-viewSettings : Bool -> SheetInfo -> Share -> Html Msg
-viewSettings show info share =
+viewSettings : Bool -> Id -> SheetInfo -> Share -> Html Msg
+viewSettings show id info share =
     if not show then
         text ""
 
@@ -7755,17 +7797,21 @@ viewSettings show info share =
                     ]
                     []
                 ]
-            , H.div [ S.marginBottom "1rem" ]
-                [ H.label [ S.display "block", S.marginBottom "0.25rem", S.fontWeight "600" ] [ text "Tags" ]
-                , H.input
-                    [ A.type_ "text"
-                    , A.value (String.join ", " info.tags)
-                    , A.onInput SettingsTagsChange
-                    , A.placeholder "tag1, tag2, tag3"
-                    , S.width "100%"
-                    ]
-                    []
-                , H.small [ S.color "#666" ] [ text "Separate tags with commas" ]
+            , Keyed.node "div"
+                [ S.marginBottom "1rem" ]
+                [ ( "label", H.label [ S.display "block", S.marginBottom "0.25rem", S.fontWeight "600" ] [ text "Tags" ] )
+                , -- NOTE: A box whose text is stored trimmed and split (tags, tiles, marks) starts from the stored value and then keeps what is typed, one box per sheet by its key. Alternative: `A.value` with a draft in the model. It shows a peer's edit in a box already typed in, and costs a draft to clear on every way out of the box.
+                  ( id
+                  , H.input
+                        [ A.type_ "text"
+                        , A.attribute "value" (String.join ", " info.tags)
+                        , A.onInput SettingsTagsChange
+                        , A.placeholder "tag1, tag2, tag3"
+                        , S.width "100%"
+                        ]
+                        []
+                  )
+                , ( "hint", H.small [ S.color "#666" ] [ text "Separate tags with commas" ] )
                 ]
             , H.div [ S.marginBottom "1rem" ]
                 [ H.label [ S.display "block", S.marginBottom "0.25rem", S.fontWeight "600" ] [ text "Sharing" ]
@@ -8884,10 +8930,24 @@ replaceMatches model sheet fr tbl matches =
         toDoc =
             displayYToDocY model.search sheet tbl.cols tbl.rows
 
-        -- A match found before the search or a filter changed can name a row
-        -- that is no longer drawn. Any one refuses the whole replace.
+        -- A match found before the search, a filter or the hidden columns
+        -- changed can name a cell that is no longer drawn. Any one refuses the
+        -- whole replace.
         undrawn =
             matches |> List.map .y |> List.filter (\y -> toDoc y == Nothing)
+
+        matchedCols =
+            matches |> List.filterMap (\{ x } -> Array.get x tbl.cols)
+
+        hidden =
+            matchedCols
+                |> List.filter (\col -> Set.member col.key sheet.hidden)
+                |> List.map
+                    (\col ->
+                        "Expected matches in columns this view draws, received one in \""
+                            ++ col.name
+                            ++ "\", which is hidden. Nothing was written. Source: Replace, after the column was hidden. Fix: show the column, or find the text again."
+                    )
 
         patchPairs =
             matches
@@ -8918,33 +8978,29 @@ replaceMatches model sheet fr tbl matches =
         forward =
             List.map Tuple.first patchPairs
 
-        refusal =
-            matches
-                |> List.filterMap (\matchIdx -> Array.get matchIdx.x tbl.cols |> Maybe.andThen (\col -> cellRefusal col fr.replaceText))
-                |> List.head
+        refusals =
+            iif (List.isEmpty undrawn) [] [ undrawnRows undrawn ]
+                ++ hidden
+                ++ List.filterMap (\col -> cellRefusal col fr.replaceText) matchedCols
     in
-    if not (List.isEmpty undrawn) then
-        ( { model | error = undrawnRows undrawn }, Cmd.none )
+    case refusals of
+        why :: _ ->
+            ( { model | error = why }, Cmd.none )
 
-    else
-        case refusal of
-            Just why ->
-                ( { model | error = why }, Cmd.none )
+        [] ->
+            if List.isEmpty forward then
+                ( model, Cmd.none )
 
-            Nothing ->
-                if List.isEmpty forward then
-                    ( model, Cmd.none )
-
-                else
-                    ( { model
-                        | sheet =
-                            { sheet
-                                | undoStack = { forward = forward, backward = List.map Tuple.second patchPairs } :: sheet.undoStack |> List.take 50
-                                , redoStack = []
-                            }
-                      }
-                    , changeDoc { id = sheet.id, data = forward }
-                    )
+            else
+                ( { model
+                    | sheet =
+                        { sheet
+                            | undoStack = { forward = forward, backward = List.map Tuple.second patchPairs } :: sheet.undoStack |> List.take 50
+                            , redoStack = []
+                        }
+                  }
+                , changeDoc { id = sheet.id, data = forward }
+                )
 
 
 {-| The column this rename would collide with, if any. Every read of a sheet is
@@ -9203,7 +9259,7 @@ with a `splice` of the characters at `["data", row, key, offset]`. Anything
 else -- a column, a row inserted, a view field, a patch this browser made up
 -- answers `Nothing`, and the caller decodes the document. Columns live in
 `data[0]`, which no patch admitted here addresses, so the column set is what
-it was and `pruneView` has nothing to prune on this path.
+it was and `followColumns` has nothing to follow on this path.
 -}
 applyCellPatches : List D.Value -> Result String Doc -> Maybe (Result String Doc)
 applyCellPatches patches doc =
@@ -11134,11 +11190,8 @@ viewCell sheet stats pins extents grab cursors mark i n col row =
                     "-1" ->
                         col.raw
 
-                    "-2" ->
-                        col.raw
-
                     _ ->
-                        editSeed col row
+                        filledText col.key row
          , A.onMouseDown CellMouseDown
          , A.onMouseUp CellMouseUp
          , A.onMouseEnter (CellHover (xy i n))
@@ -11156,7 +11209,8 @@ viewCell sheet stats pins extents grab cursors mark i n col row =
         )
     <|
         if sheet.write /= Nothing && sheet.select == rect i n i n then
-            viewEditCell sheet col
+            -- A name or a type is text, whatever editor the column's cells open.
+            viewEditCell sheet (iif (n < 1) { col | typ = Text } col)
 
         else
             case String.fromInt n of
@@ -11471,7 +11525,7 @@ subtotalCol sheet cols =
 
 groupValue : Col -> Row -> String
 groupValue by row =
-    iif (blankCell by.key row) "" (cellText by.key row)
+    filledText by.key row
 
 
 
@@ -12089,12 +12143,13 @@ viewDashboard tiles =
             )
 
 
-viewDashboardSettings : List String -> Html Msg
-viewDashboardSettings tiles =
+viewDashboardSettings : Id -> List String -> Html Msg
+viewDashboardSettings id tiles =
     H.div [ S.displayFlex, S.flexDirectionColumn, S.gapRem 0.5, S.paddingRem 1, S.minWidth "25vw" ]
-        [ H.label [ S.displayFlex, S.flexDirectionColumn, S.gapRem 0.25, S.fontSizeRem 0.875 ]
-            [ text "tiles, one sheet reference per line"
-            , H.textarea [ A.class "mono", A.rows 10, A.value (String.join "\n" tiles), A.placeholder "@chart:burn-by-department\n@query:budget-burn", A.spellcheck False, A.onInput (InputChange DashboardTiles) ] []
+        [ Keyed.node "label"
+            [ S.displayFlex, S.flexDirectionColumn, S.gapRem 0.25, S.fontSizeRem 0.875 ]
+            [ ( "label", text "tiles, one sheet reference per line" )
+            , ( id, H.textarea [ A.class "mono", A.rows 10, A.placeholder "@chart:burn-by-department\n@query:budget-burn", A.spellcheck False, A.onInput (InputChange DashboardTiles) ] [ text (String.join "\n" tiles) ] )
             ]
         , H.p [ S.fontSizeRem 0.875, S.color "#666" ]
             [ text "Each tile is that sheet, embedded, so it shows whatever the sheet shows." ]
@@ -12139,18 +12194,20 @@ viewChartSettings model cfg =
             [ text "split by"
             , H.input [ A.class "mono", A.value cfg.series, A.placeholder "department", A.onInput (InputChange ChartSeries) ] []
             ]
-        , H.label [ S.displayFlex, S.flexDirectionColumn, S.gapRem 0.25, S.fontSizeRem 0.875 ]
-            [ text "mark these days"
-            , H.textarea
-                [ A.class "mono"
-                , A.rows 3
-                , A.value (cfg.annotations |> List.map (\( on, label ) -> String.trim (on ++ " " ++ label)) |> String.join "\n")
-                , A.placeholder "2026-03-01 price change\n2026-06-14 storm"
-                , A.title "one day and its label per line; marks are drawn only where the across column reads as a day"
-                , A.spellcheck False
-                , A.onInput (InputChange ChartAnnotations)
-                ]
-                []
+        , Keyed.node "label"
+            [ S.displayFlex, S.flexDirectionColumn, S.gapRem 0.25, S.fontSizeRem 0.875 ]
+            [ ( "label", text "mark these days" )
+            , ( model.sheet.id
+              , H.textarea
+                    [ A.class "mono"
+                    , A.rows 3
+                    , A.placeholder "2026-03-01 price change\n2026-06-14 storm"
+                    , A.title "one day and its label per line; marks are drawn only where the across column reads as a day"
+                    , A.spellcheck False
+                    , A.onInput (InputChange ChartAnnotations)
+                    ]
+                    [ text (cfg.annotations |> List.map (\( on, label ) -> String.trim (on ++ " " ++ label)) |> String.join "\n") ]
+              )
             ]
         , H.p [ S.fontSizeRem 0.875, S.color "#666" ]
             [ text <|
@@ -12774,14 +12831,22 @@ viewChart cfg tbl =
         placed =
             place series
 
-        -- A bar chart stacks its series, so its axis spans the sums on each
-        -- label; every other kind draws each series over the others. A box
+        -- A bar chart stacks its series, so its axis spans every edge of each
+        -- label's stack, which with mixed signs goes past the sum; every other kind draws each series over the others. A box
         -- spans its whiskers, which is the widest of the five and the only pair
         -- that must be inside the picture.
         stacked =
             points
-                |> List.foldl (\( x, v ) acc -> Dict.insert x (v + Maybe.withDefault 0 (Dict.get x acc)) acc) Dict.empty
-                |> Dict.values
+                |> List.foldl
+                    (\( x, v ) ( sums, edges ) ->
+                        let
+                            edge =
+                                v + Maybe.withDefault 0 (Dict.get x sums)
+                        in
+                        ( Dict.insert x edge sums, edge :: edges )
+                    )
+                    ( Dict.empty, [] )
+                |> Tuple.second
 
         heights =
             case cfg.kind of
@@ -13554,7 +13619,7 @@ view ({ sheet } as model) =
                         [ viewChartSettings model cfg ]
 
                     Ok (Dashboard tiles) ->
-                        [ viewDashboardSettings tiles ]
+                        [ viewDashboardSettings sheet.id tiles ]
 
                     Ok (NetSocket cfg) ->
                         [ viewNetSocket model cfg ]
@@ -13579,7 +13644,7 @@ view ({ sheet } as model) =
             , viewDeleteConfirm model.deleteConfirm
             , viewPending model.pending
             , viewImport model.importing
-            , viewSettings model.showSettings info model.share
+            , viewSettings model.showSettings sheet.id info model.share
             , viewShortcuts model.showShortcuts
             , viewPalette model
             , viewHistory model.error sheet.doc model.history

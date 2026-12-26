@@ -222,6 +222,15 @@ Deno.test({
       });
       assertEquals(asked.length, 1, "a locked link asks for its password");
 
+      // A reload opens the sheet only while the url still holds the link's token.
+      await page.type_(page.all("input[placeholder=search]")[0], "norw");
+      const searched = `?q=norw&share=${token}`;
+      assertEquals(page.search(), searched, "a search keeps the rest of the query string");
+      await page.go(`/table:countries${searched}#settings`);
+      await page.click(page.all("button[aria-label='close the sheet settings']")[0]);
+      assertEquals(page.search(), searched, "and so does closing the settings");
+      assertEquals(page.all("div[role='dialog']").length, 0);
+
       const says = async (email: string, password: string, said: string) => {
         await page.type_(page.all('#account input[name="email"]')[0], email);
         await page.type_(page.all('#account input[name="password"]')[0], password);
@@ -259,6 +268,13 @@ Deno.test({
       const copied: string[] = [];
       await copyWith((text) => Promise.resolve(void copied.push(text)));
       assertEquals(copied, ["Norway"], "the selected cell is what is copied");
+      const dom = globalThis as unknown as {
+        document: { getSelection(): { selectAllChildren(el: unknown): void; removeAllRanges(): void } };
+      };
+      dom.document.getSelection().selectAllChildren(page.all("#account")[0]);
+      await copyWith((text) => Promise.resolve(void copied.push(text)));
+      assertEquals(copied, ["Norway"], "text selected on the page is left to the browser's own copy");
+      dom.document.getSelection().removeAllRanges();
       await copyWith(() => Promise.reject(new Error("Document is not focused.")));
       await until(page.settle, "the refused copy", () => page.text().includes("Nothing was copied"));
       assert(page.text().includes("Document is not focused."), "with the browser's own reason");
@@ -1183,7 +1199,7 @@ if (SHELL.length < 2) {
  * one entry.
  */
 const worker = (
-  online: (url: string) => Response | undefined,
+  online: (url: string) => Response | Promise<Response> | undefined,
   { putFails = false }: { putFails?: boolean } = {},
 ) => {
   const key = (request: string | { url: string }) =>
@@ -1524,6 +1540,30 @@ Deno.test("with no network the shell comes out of the cache", async () => {
     "Expected https://sheets.test/index.js from the network or from the scrapsheets-shell cache, received neither",
     "a path with no network and no cached copy is refused by name, not silently",
   );
+
+  // A network that takes the request and never answers: ten seconds, then the cached copy. With no copy the browser's
+  // own timeout is the only one, because giving up early would answer with nothing.
+  const timers = holdTimers();
+  try {
+    const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const stalled = () => new Promise<Response>(() => {});
+    let answers = true;
+    const slow = worker((url) => answers ? fresh(url) : stalled());
+    await slow.install();
+    await slow.hit("/style.css");
+    assertEquals(timers.count(10_000), 0, "an answer clears the wait");
+    answers = false;
+    const waiting = slow.hit("/index.js");
+    await turn();
+    assertEquals(timers.count(10_000), 1, "the wait is bounded");
+    timers.fire(10_000);
+    assertEquals(await (await waiting)?.text(), "fresh /index.js", "and then the cached copy answers");
+    worker(stalled).hit("/index.js");
+    await turn();
+    assertEquals(timers.count(10_000), 0, "with nothing cached there is nothing to give up for");
+  } finally {
+    timers.release();
+  }
 });
 
 // The real Cache.addAll() rejects if any fetch answers with a non-2xx status,

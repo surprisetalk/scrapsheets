@@ -10,7 +10,7 @@
 import { assert, assertEquals } from "@std/assert";
 import { EXAMPLES } from "./src/examples.mjs";
 import { checkAnswer } from "./src/page.mjs";
-import { boot, El, until } from "./page_harness.ts";
+import { boot, El, shelf, until } from "./page_harness.ts";
 
 // Three tests boot the library and then only read what it rendered, so they
 // share one page. What that saves is Elm's first paint and not the harness
@@ -360,7 +360,7 @@ Deno.test("a share answer names the sheet it is about, or it does not land", asy
 });
 
 Deno.test("hiding a column stops it rendering, and show-all brings it back", async () => {
-  const { all, click, text } = await boot("http://localhost/table:countries");
+  const { app, all, click, doc, dom, settle, text, type_ } = await boot("http://localhost/table:countries");
   // A hidden column keeps its x coordinate and only stops rendering, so the cell
   // is still in the DOM carrying display:none rather than being spliced out --
   // filtering the column array instead would shift every selection index in the
@@ -382,6 +382,33 @@ Deno.test("hiding a column stops it rendering, and show-all brings it back", asy
   await click(showAll);
   assertEquals(blanked(), 0, "show all should bring the column back");
   assert(!text().includes("columns hidden"), "and the filter bar should stop saying so");
+
+  // Replace All writes only the cells on screen, whether the column was hidden before the search or after it.
+  const patches: { path: unknown[]; value: unknown }[] = [];
+  app.ports.changeDoc.subscribe((sent: { data: typeof patches }) => patches.push(...sent.data));
+  const found = async (hidden: boolean) => {
+    const cols = [{ name: "a", type: "text", key: "0" }, { name: "b", type: "text", key: "1", hidden }];
+    app.ports.docSelected.send({
+      id: "table:found",
+      data: { doc: { type: "table", data: [cols, { "0": "cat", "1": "cat" }] } },
+    });
+    await settle();
+    doc.body.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "h", ctrlKey: true, bubbles: true }));
+    await settle();
+    await type_(all("#find-input")[0], "cat");
+    await type_(all("input[placeholder='Replace with...']")[0], "dog");
+  };
+  const replaceAll = () => click(all("button").find((b) => b.textContent === "Replace All"));
+  await found(true);
+  await replaceAll();
+  assertEquals(patches.map((p) => [p.path, p.value]), [[[1, "0"], "dog"]], "a hidden cell is not found");
+  patches.length = 0;
+  await found(false);
+  await click(all("span.funnel")[1]);
+  await click(all("button").find((b) => b.textContent?.trim() === "Hide column"));
+  await replaceAll();
+  assertEquals(patches, [], "a match hidden since it was found refuses the replace");
+  assert(text().includes('received one in "b", which is hidden'), `the refusal names the column, got ${text()}`);
 });
 
 // Sort, filter, hidden columns and dragged widths used to live in the model and
@@ -555,12 +582,14 @@ Deno.test("arranging a sheet writes the arrangement onto its columns", async () 
   assertEquals(checks.map((c) => [c.action, c.path]), [["del", [0, "0", "check"]]]);
   await click(all("span.funnel")[0]);
 
-  // Undoing a column delete puts the column's rule back with it.
-  const ruled = { name: "size", type: "enum:s,m", key: "4", check: { required: true } };
-  open("table:undeleted", [[ruled, { name: "n", type: "int", key: "3" }], { "4": "s", "3": 1 }]);
+  // Undoing a column delete puts the column's rule and its arrangement back with it, in the document and on screen.
+  const ruled = { name: "size", type: "num", key: "4", check: { required: true } };
+  const kept = { name: "n", type: "int", key: "3", sort: "asc", rank: 2 };
+  const whole = [[{ ...ruled, decimals: 2, sort: "desc", rank: 1 }, kept], { "4": 1.5, "3": 1 }];
+  open("table:undeleted", whole);
   await settle();
   checks.length = 0;
-  const sized = all("td").find((td) => td.textContent?.trim() === "s");
+  const sized = all("td").find((td) => td.textContent?.trim() === "1.50");
   for (const type of ["mouseenter", "mousedown", "mouseup"])
     sized?.dispatchEvent(new dom.window.MouseEvent(type, { bubbles: type !== "mouseenter" }));
   await settle();
@@ -568,10 +597,33 @@ Deno.test("arranging a sheet writes the arrangement onto its columns", async () 
   await settle();
   app.ports.lineageLoaded.send({ id: "table:undeleted", rows: [] });
   await until(settle, "the column delete", () => checks.length > 0);
+  const changed = async (data: unknown[]) => {
+    app.ports.docChanged.send({
+      id: "table:undeleted",
+      data: { doc: { type: "table", data }, handle: null, patchInfo: null, patches: [] },
+    });
+    await settle();
+  };
+  const sorts = () => all("span.sort").map((s) => s.textContent);
+  await changed([[kept], { "3": 1 }]);
+  assertEquals(sorts(), ["n ▲"]);
   checks.length = 0;
   doc.body.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true }));
   await until(settle, "the undo of the column delete", () => checks.length > 0);
-  assertEquals(checks[0].value, [0, 0, ruled], "the column comes back whole, its check included");
+  assertEquals(
+    checks.map((c) => [c.path, c.value]),
+    [
+      [[0], [0, 0, ruled]],
+      [[1, "4"], 1.5],
+      [[0, "0", "decimals"], 2],
+      [[0, "0", "sort"], "desc"],
+      [[0, "0", "rank"], 1],
+    ],
+    "the column comes back whole, its check and its arrangement included",
+  );
+  await changed(whole);
+  assert(all("td").some((td) => td.textContent?.trim() === "1.50"), "and it draws at its two decimals with no reload");
+  assertEquals(sorts(), ["size ▼1", "n ▲2"], "in its old place among the sort keys");
 
   // A shade written directly on a text column -- never offered by this panel,
   // whose select sits behind the same numeric gate as decimals and format, but
@@ -721,6 +773,31 @@ Deno.test("every modal, icon button and bare input says what it is", async () =>
     "the ⊞ link is named, and the wordmark beside it needs no label",
   );
   assertEquals(labels("#account input"), ["email", "password"]);
+
+  // The tags box keeps what is typed, separators included, and a navigation with the panel up gives the next sheet a
+  // box of its own.
+  const tagged: { id: string; data: { tags: string[] } }[] = [];
+  app.ports.updateLibrary.subscribe((sent: (typeof tagged)[number]) => {
+    tagged.push(sent);
+    app.ports.librarySynced.send({ ...shelf, [sent.id]: { name: "countries", tags: sent.data.tags } });
+  });
+  const tags = () => all("input[placeholder='tag1, tag2, tag3']")[0] as unknown as El & { value: string };
+  for (const typed of ["a", "a,", "a, ", "a, b"]) {
+    await type_(tags(), typed);
+    assertEquals(tags().value, typed);
+  }
+  assertEquals(tagged.at(-1), { id: "table:countries", data: { ...tagged[0].data, tags: ["a", "b"] } });
+  const go = async (path: string) => {
+    dom.window.history.pushState({}, "", path);
+    dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+    await settle();
+  };
+  await go("/table:currencies#settings");
+  const others = (shelf as Record<string, { tags?: string[] }>)["table:currencies"].tags ?? [];
+  assertEquals(tags().value, others.join(", "), "another sheet's box holds that sheet's tags");
+  await type_(tags(), "c");
+  assertEquals([tagged.at(-1)?.id, tagged.at(-1)?.data.tags], ["table:currencies", ["c"]]);
+  await go("/table:countries#settings");
   assertEquals(labels("main > input"), ["search the rows"]);
   assertEquals(
     labels(".grip[role='separator'][tabindex='0']").slice(0, 2),
@@ -983,6 +1060,45 @@ Deno.test("a sheet opens arranged the way it was left", async () => {
   all("#new-cell")[0].dispatchEvent(new dom.window.FocusEvent("blur"));
   await settle();
   assertEquals(patches.map((p) => [p.action, p.path, p.value]), [["set", [1, "0"], ["blue", "green"]]]);
+
+  // What a double-click opens, by row: stats, types, names, then the data.
+  const opened = async (row: number, col: number) => {
+    const cols = [
+      { name: "price", type: "num", key: "0" },
+      { name: "size", type: "enum:s,m", key: "1" },
+      { name: "ok", type: "bool", key: "2" },
+    ];
+    app.ports.docSelected.send({
+      id: "table:opened",
+      data: { doc: { type: "table", data: [cols, { "0": null, "1": "s", "2": true }] } },
+    });
+    await settle();
+    patches.length = 0;
+    const td = [...all("tbody tr")[row].querySelectorAll("td")][col];
+    for (const type of ["mouseenter", "mousedown", "mouseup", "click", "dblclick"]) await fire(td, type);
+    return all("#new-cell").map((el) => el as unknown as El & { tagName: string; value: string });
+  };
+  const left = async () => {
+    all("#new-cell")[0]?.dispatchEvent(new dom.window.FocusEvent("blur"));
+    await settle();
+    return patches.map((p) => [p.path, p.value]);
+  };
+  assertEquals((await opened(0, 0)).length, 0, "the stats row is computed, so it opens no editor");
+  assertEquals(await left(), [], "and leaving it renames nothing");
+  for (const [row, col, value] of [[1, 1, "enum:s,m"], [2, 1, "size"], [1, 2, "bool"], [2, 2, "ok"]] as const) {
+    assertEquals(
+      (await opened(row, col)).map((el) => [el.tagName, el.value]),
+      [["INPUT", value]],
+      "a name or a type is edited as text, whatever the column holds",
+    );
+  }
+  const [retype] = await opened(1, 1);
+  await type_(retype, "enum:s,m,l");
+  assertEquals(await left(), [[[0, "1", "type"], "enum:s,m,l"]]);
+  assertEquals((await opened(3, 1)).map((el) => el.tagName), ["SELECT"], "an option is still picked from the list");
+  assertEquals((await opened(3, 2)).length, 0, "a boolean cell is its checkbox");
+  assertEquals((await opened(3, 0)).map((el) => el.value), [""], "a null cell opens empty");
+  assertEquals(await left(), [[[1, "0"], ""]], "and leaving it unchanged never stores the word NULL");
 });
 
 // A query's columns sort, filter and hide, and its rows are a table the view
@@ -1038,6 +1154,10 @@ Deno.test("the keyboard moves over a query's result, and a write to it is refuse
     return rect(this.classList.contains("r0") ? Math.max(top, -1) : top, left, 100, 20);
   };
 
+  app.ports.copyToClipboard.subscribe((tsv: string) => assert(tsv, "nothing selected copies nothing"));
+  app.ports.requestCopy.send(null);
+  await settle();
+
   const police = all("td").find((td) => td.textContent?.trim() === "Police");
   assert(police, "the result is drawn");
   await fire(police, "mouseenter");
@@ -1078,6 +1198,14 @@ Deno.test("the keyboard moves over a query's result, and a write to it is refuse
   await key({ key: "End", ctrlKey: true });
   assertEquals(selected(), ["0.3"], "Ctrl+End is the last");
   await scrolled(50);
+  const copied: string[] = [];
+  app.ports.copyToClipboard.subscribe((tsv: string) => copied.push(tsv));
+  const copy = async () => {
+    app.ports.requestCopy.send(null);
+    await settle();
+  };
+  await copy();
+  assertEquals(copied, ["0.3"], "a computed cell copies as a typed one does");
   await key({ key: "a", ctrlKey: true });
   assertEquals(selected().length, 6, "Ctrl+A selects the whole result");
 

@@ -9059,7 +9059,7 @@ const parseDelimited = (
   // line that does not, not stored as NaN.
   const cols: Col[] = headers.map((name, i) => ({
     name,
-    type: (types[name] ?? inferType(dataRows.map((row) => row.fields[i] || ""))) as Type,
+    type: (Object.hasOwn(types, name) ? types[name] : inferType(dataRows.map((row) => row.fields[i] || ""))) as Type,
     key: String(i),
   }));
   const rows: Row[] = dataRows.map(({ fields, line }) => {

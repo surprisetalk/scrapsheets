@@ -422,6 +422,15 @@ suite =
                         in
                         [ sorted [ "9", "10", "1a", "" ], sorted [ "1a", "", "9", "10" ], sorted [ "10", "1a", "", "9" ] ]
                             |> Expect.equal (List.repeat 3 [ "", "9", "10", "1a" ])
+                , test "a null sorts with the blanks, not as the word NULL" <|
+                    \_ ->
+                        [ E.string "Alice", E.null, E.string "Zed" ]
+                            |> List.map (Dict.singleton "0")
+                            |> Array.fromList
+                            |> filterAndSortIndexed "" { emptySheet | sort = [ ( "0", Ascending ) ] } cols0
+                            |> Array.map Tuple.first
+                            |> Array.toList
+                            |> Expect.equal [ 1, 0, 2 ]
                 , test "a plain click cycles asc, desc, off and drops the other keys" <|
                     \_ ->
                         let
@@ -1942,9 +1951,8 @@ suite =
                         |> Expect.equal (Ok emptyView)
             , test "an arrangement goes when its column goes" <|
                 \_ ->
-                    -- An undo used to restore the sort rank a column had when it
-                    -- was deleted, colliding with a rank written since; and a
-                    -- pushed column reuses a deleted key and inherited the lot.
+                    -- A pushed column reuses a deleted key, and inherited its
+                    -- arrangement while this kept it.
                     let
                         two =
                             D.decodeString docDecoder
@@ -1960,7 +1968,7 @@ suite =
                             }
 
                         pruned =
-                            pruneView two arrangedOnThree
+                            followColumns emptyView two arrangedOnThree
                     in
                     ( pruned.hidden, pruned.sort, pruned.widths )
                         |> Expect.equal ( Set.singleton "1", [ ( "0", Descending ) ], Dict.singleton "1" 220 )
@@ -1968,8 +1976,8 @@ suite =
                 \_ ->
                     -- A column whose name is a JSON number falls back to a key of
                     -- "" when the table decodes it. Read as "1" here, the
-                    -- arrangement sat under a key nothing rendered and pruneView
-                    -- then deleted it.
+                    -- arrangement sat under a key nothing rendered and
+                    -- followColumns then dropped it.
                     """{"type":"table","data":[[{"name":2024,"type":"text","key":"1","hidden":true}]]}"""
                         |> D.decodeString viewDecoder
                         |> Result.map .hidden

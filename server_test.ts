@@ -4394,6 +4394,9 @@ Deno.test(async function allTests(t) {
     assertEquals(seen.rows, [{ "0": 1, "1": true, "2": "a" }, { "0": 2, "1": false, "2": "b" }]);
     assertEquals(seen.count, 2);
     assertEquals(await sheets(), 0, "a preview makes no sheet");
+    // "constructor" is a name every object inherits, and its type is still the guess.
+    const races = await (await send("/import/preview", "constructor,points\nAMG,1\n")).json();
+    assertEquals(races.data.cols.map((c: { type: string }) => c.type), ["text", "num"]);
 
     // A settled type overrides the guess, and the sheet is made with it.
     const types = (t: unknown) => `?types=${encodeURIComponent(JSON.stringify(t))}`;
