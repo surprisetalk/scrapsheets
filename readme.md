@@ -704,11 +704,11 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   each call seeds mulberry32 from an FNV-1a hash of the whole call. A non-finite draw is refused.
 - A query is a stranger's code, and AlaSQL compiles it to JavaScript text. `confine()` in `register()` wraps
   `alasql.parse`: `checkParts()` passes one select, or one `search` with the selectors in `SELECTORS`, made of the kinds
-  in `PARTS`, with no quote, backslash or line break in a name. AlaSQL's file, URL and table readers are deleted, its
-  statement cache is off, its variables are cleared before each parse but for `params`, `->` and `json_extract()` read
-  own fields only, and a method call, an `into`, a `with` and a second statement are refused. A new kind of expression
-  needs a name in `PARTS` and a hostile case in "a query is one select of data". `checkParts()` also sends `min`, `max`,
-  `sum`, `total`, `avg` and `count` to `alasql.aggr`, in place of AlaSQL's inline ones, except in a pivot.
+  in `PARTS`, with no quote, backslash, tab or line break in a name. AlaSQL's file, URL and table readers are deleted,
+  its statement cache is off, its variables are cleared before each parse but for `params`, `->` and `json_extract()`
+  read own fields only, and a method call, an `into`, a `with` and a second statement are refused. A new kind of
+  expression needs a name in `PARTS` and a hostile case in "a query is one select of data". `checkParts()` also sends
+  `min`, `max`, `sum`, `total`, `avg` and `count` to `alasql.aggr`, in place of AlaSQL's inline ones, except in a pivot.
 - Blanks: an aggregate skips a null, a missing value, an empty text and a NaN, and keeps a 0. One loop in `register()`
   wraps every `alasql.aggr` entry in that rule. A group with no value answers null, and 0 for `count` and `total`.
   `array()`, `first()` and `last()` keep blanks. AlaSQL's scalars and casts answer a blank for a blank, where its own

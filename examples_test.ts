@@ -395,7 +395,10 @@ Deno.test("a query is one select of data, and no text in it reaches the engine a
         `select cast(x as ["+(${run})+"]) as k from ?`,
         `create function f as \`\`function(){${run}}\`\``,
         "select new Date() as k",
-        // An aggregate's call is put in brackets after it is read, so it is read all the same.
+        `select count(*) as k from ? group by [a\t(${run})]`,
+        `select count(*) as k from ? group by rollup([a\t(${run})])`,
+        `select count(*) as k from ? group by {a:'b\t(${run})\t'}`,
+        // An aggregate is rewritten as the tree is read, and its call is read all the same.
         `select min(year([\\]+(${run})//])) as k from ?`,
         `select max(\`x"](1)+(${run})//\`(x)) as k from ?`,
         `select sum(abs(\`\`${run}\`\`)) as k from ?`,
@@ -433,6 +436,12 @@ Deno.test("a query is one select of data, and no text in it reaches the engine a
       if (code.includes(" in (")) assert(said instanceof Array || typeof said === "string", code);
       else assert(typeof said === "string", `${name} answered ${JSON.stringify(said)} to: ${code}`);
     }
+    // A text may hold a tab, and a group by still reads it as text.
+    for (const text of [`lower('a\t(${run})\t')`, `x + 'a\t(${run})\t'`, `replace(x, '\t', '')`]) {
+      assertEquals(ask(`select count(*) as k from ? group by ${text}`).data, [{ k: 1 }], `${name}: ${text}`);
+      assertEquals(world.ran, undefined, `${name} ran the text of: ${text}`);
+    }
+    assertEquals(ask(`select 'a\tb' as k from ?`).data, [{ k: "a\tb" }], name);
     // What one query named is gone before the next reads.
     assertEquals(ask("search / as @leak return (@leak->x as k) from ?").data, [{ k: "a" }], name);
     assertEquals(ask("select @leak as k").data, [{ k: undefined }], name);

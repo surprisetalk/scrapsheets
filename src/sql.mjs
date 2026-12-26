@@ -3397,10 +3397,12 @@ const checkParts = (ast, kinds) => {
     const [key, node, folded] = left.pop();
     if (typeof node === "string") {
       // The engine escapes a text value and pastes a name.
-      if (/[\\'`\r\n\u2028\u2029]/.test(node) || node === "__proto__" || (node.includes('"') && !NAMES.includes(key))) {
+      if (
+        /[\\'`\t\r\n\u2028\u2029]/.test(node) || node === "__proto__" || (node.includes('"') && !NAMES.includes(key))
+      ) {
         refuse(
           `the name or {…} text ${JSON.stringify(node.slice(0, 80))}`,
-          "leave quotes, backslashes and line breaks out of a name, and out of a text inside {…}",
+          "leave quotes, backslashes, tabs and line breaks out of a name, and out of a text inside {…}",
         );
       }
       continue;
@@ -3488,6 +3490,14 @@ const confine = (alasql) => {
     const js = (part) => typeof part === "object" ? part.toJS(...at) : JSON.stringify(part);
     return `alasql.utils.arrow(${js(this.left)},${js(this.right)})`;
   };
+  // AlaSQL joins a grouped term's name to its compiled text with a tab, then compiles what follows the first tab. A text
+  // spells its tab as an escape in both, and checkParts refuses one in a name.
+  for (const spelling of ["toJS", "toString"]) {
+    const spell = yy.StringValue.prototype[spelling];
+    yy.StringValue.prototype[spelling] = function () {
+      return spell.call(this).replaceAll("\t", "\\t");
+    };
+  }
   // A sign makes a 0 of a blank.
   const sign = yy.UniOp.prototype.toJS;
   yy.UniOp.prototype.toJS = function (...at) {
