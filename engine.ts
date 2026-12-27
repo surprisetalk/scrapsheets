@@ -1,6 +1,6 @@
 // The process that runs queries. main.ts starts it with no permission and no environment, and gives it this text as its
-// program. It reads frames, 4 bytes of length and then node:v8's structured clone: first the two libraries, and then one
-// query after another. It writes one frame for each query, and ends when its input does.
+// program. It reads frames, 4 bytes of length and then node:v8's structured clone: first the two libraries as one script,
+// and then one query after another. It writes one frame for each query, and ends when its input does.
 import { deserialize, serialize } from "node:v8";
 import { Script } from "node:vm";
 import { Buffer } from "node:buffer";
@@ -14,7 +14,7 @@ export type Plan = {
   offset: number;
 };
 type Result = { columns: { columnid: string }[]; data: Rows };
-export type Libraries = { alasql: string; sql: string; cache?: Uint8Array };
+export type Libraries = { source: string; cache?: Uint8Array };
 export type Ask = { plan: Plan; docs: Record<string, Rows>; loaded: number; profiled: boolean };
 export type Answer = { result: Result; stages: Record<string, unknown>[] } | {
   failed: "engine" | "windows";
@@ -51,13 +51,10 @@ const send = (answer: Answer | Uint8Array) => {
   for (const part of [head, body]) for (let at = 0; at < part.length;) at += Deno.stdout.writeSync(part.subarray(at));
 };
 
-const { alasql, sql, cache }: Libraries = await receive();
-const { applyWindows, explain, nearest, register, timed } = await import(
-  URL.createObjectURL(new Blob([sql], { type: "text/javascript" }))
-);
-// V8 spends 0.15 s to compile AlaSQL, and caches a script but not a module.
-const script = new Script(alasql, { cachedData: cache && Buffer.from(cache) });
-const ala = script.runInThisContext();
+const { source, cache }: Libraries = await receive();
+// V8 spends 0.15 s to compile the libraries, and caches a script but not a module.
+const script = new Script(source, { cachedData: cache && Buffer.from(cache) });
+const { ala, applyWindows, explain, nearest, register, timed } = script.runInThisContext();
 ala.options.modifier = "RECORDSET";
 register(ala);
 if (!cache) {

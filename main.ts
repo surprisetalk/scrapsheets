@@ -348,7 +348,17 @@ const [, bundle, exported] = alasqlSource.match(/^([\s\S]*)export\s*\{\s*([\w$]+
     Source: "src/alasql.mjs",
     Fix: "read what `deno task vendor` wrote",
   });
-const libraries: Libraries = { alasql: `(() => {"use strict";${bundle}\nreturn ${exported};})()`, sql: sqlSource };
+const names = [...sqlSource.matchAll(/^export const (\w+)/gm)].map(([, name]) => name);
+if (/^(?:import|export (?!const ))/m.test(sqlSource)) {
+  throw new Error(
+    "Expected no import, and no export but `export const`. Source: src/sql.mjs, which main.ts turns into a script for engine.ts. Fix: write the export as a const.",
+  );
+}
+const libraries: Libraries = {
+  source: `({ ala: (() => {"use strict";${bundle}\nreturn ${exported};})(), ...(() => {"use strict";${
+    sqlSource.replace(/^export const /gm, "const ")
+  }\nreturn { ${names} };})() })`,
+};
 let packed = serialize(libraries);
 // The unit has 1 GB. A query takes about 36 times the bytes of its rows, in this process and its engine together, so 16 MB
 // of rows fit beside the server, and so do two engines that fill their memory.

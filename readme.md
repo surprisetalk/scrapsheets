@@ -739,7 +739,7 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   `main.ts` read at its start. `main.ts` never runs AlaSQL. `evaluate()` sends the plan and the rows and takes one
   answer, both as `node:v8` structured clone. A query past `MAX_QUERY_MS` is killed (504), and one that needs more than
   `ENGINE_MB` ends only its own engine (400). One spare engine waits started. The first engine sees no query: it sends
-  V8's compile cache of AlaSQL, which every later one loads.
+  V8's compile cache of the two libraries, which every later one loads.
 - An engine is reused for `KEPT_MS`, only when the same account runs the same text: what a session typed counts as one
   text, a query sheet, chart or alert as its own. A text with a snippet and a query through an API key take a new
   engine.

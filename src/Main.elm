@@ -130,6 +130,7 @@ import Html as H exposing (Html, text)
 import Html.Attributes as A
 import Html.Events as A
 import Html.Keyed as Keyed
+import Html.Lazy as Lazy
 import Html.Style as S
 import Http
 import Json.Decode as D
@@ -7724,7 +7725,7 @@ updateShareLoad value model =
                 )
 
 
-libraryCols : Model -> Array Col
+libraryCols : { m | freshness : Dict Id Freshness, trash : Bool } -> Array Col
 libraryCols model =
     Array.fromList <|
         List.concat
@@ -9160,7 +9161,7 @@ emptyNetTable =
     }
 
 
-resolveTable : Model -> Result String Table
+resolveTable : { m | sheet : Sheet, library : Dict Id SheetInfo, codex : Maybe { id : Id, tables : Maybe (Result String (List CodexTable)), picked : Maybe String, filters : List CodexFilter }, freshness : Dict Id Freshness, trash : Bool } -> Result String Table
 resolveTable model =
     case ( model.sheet.doc, model.sheet.table ) of
         ( Ok (Tab tbl), _ ) ->
@@ -11417,7 +11418,7 @@ sumColumn rows key =
 -- rather than the first.
 
 
-viewGallery : Model -> Html Msg
+viewGallery : { m | sheet : Sheet, library : Dict Id SheetInfo, freshness : Dict Id Freshness, trash : Bool } -> Html Msg
 viewGallery model =
     let
         demos =
@@ -13494,110 +13495,117 @@ viewQueryEditor model query =
         ]
 
 
+
+-- NOTE: The table is lazy: a palette key, a notice or a timer redraws no cell. So the seven arguments are parts of the model as they are stored, because Elm compares them by reference. Alternative: a lazy row. Every row reads the selection, so a click would still redraw all of them.
+
+
+viewTable : Sheet -> Dict Id SheetInfo -> Maybe { id : Id, tables : Maybe (Result String (List CodexTable)), picked : Maybe String, filters : List CodexFilter } -> Dict Id Freshness -> Bool -> String -> List Peer -> Html Msg
+viewTable sheet library codex freshness trash search peers =
+    let
+        info =
+            library |> Dict.get sheet.id |> Maybe.map .name |> Maybe.withDefault ""
+    in
+    case resolveTable { sheet = sheet, library = library, codex = codex, freshness = freshness, trash = trash } of
+        Err "" ->
+            H.div [ S.textAlignCenter, S.paddingRem 2, S.color "#666" ] [ text "loading" ]
+
+        Err err ->
+            H.p [] [ text err ]
+
+        Ok { cols, rows } ->
+            let
+                sortedRows =
+                    filterAndSort search sheet cols rows
+
+                -- What the filter keeps, a collapsed group still counted: the filter bar and the footers
+                -- speak of the filter, not of the folds.
+                unfolded =
+                    if Set.isEmpty sheet.collapsed then
+                        sortedRows
+
+                    else
+                        filterAndSort search { sheet | collapsed = Set.empty } cols rows
+
+                doc =
+                    sheet.doc |> Result.withDefault Library
+
+                pins =
+                    pinLeft sheet cols
+
+                -- The ends of every shaded column, over the rows as
+                -- drawn: sorted, filtered and searched, the way the
+                -- totals line below them is.
+                extents =
+                    cols
+                        |> Array.toList
+                        |> List.filterMap
+                            (\col ->
+                                -- `if` and not `iif`, which is
+                                -- strict and would fold every
+                                -- column's rows whether it is
+                                -- shaded or not. `numericColumn`
+                                -- because a shade word may arrive
+                                -- on a text column from a document
+                                -- this panel never wrote, and no
+                                -- extent is what stops it drawing.
+                                if Dict.member col.key sheet.shades && numericColumn col.typ then
+                                    columnExtent sortedRows col |> Maybe.map (Tuple.pair col.key)
+
+                                else
+                                    Nothing
+                            )
+                        |> Dict.fromList
+
+                -- Where the other tabs are, by drawn cell. Two peers on
+                -- one cell: the later in the list shows.
+                -- REVIEW: A cell is the sender's display coordinates. Alternative: send the document row and map back through displayYToDocY. It costs an inverse mapping per row, and removes the offset between peers with a different search, filter or sort.
+                cursors =
+                    peers
+                        |> List.filterMap (\peer -> peer.cell |> Maybe.map (\cell -> ( ( cell.x, cell.y ), peer.colour )))
+                        |> Dict.fromList
+
+                -- The row handle, only where a drop has an honest target.
+                grab =
+                    (case doc of
+                        Tab _ ->
+                            True
+
+                        _ ->
+                            False
+                    )
+                        && inDocumentOrder search sheet cols rows
+            in
+            case doc of
+                Chart cfg ->
+                    viewChart cfg { cols = cols, rows = rows }
+
+                Dashboard tiles ->
+                    viewDashboard tiles
+
+                _ ->
+                    H.div []
+                        [ iif (doc == Library) (viewGallery { sheet = sheet, library = library, freshness = freshness, trash = trash }) (text "")
+                        , viewFilterBar sheet (Array.length unfolded) (Array.length rows)
+                        , H.table [ A.onMouseLeave (CellHover (xy -1 -1)), A.attribute "role" "grid", A.attribute "aria-multiselectable" "true", A.attribute "aria-label" (iif (doc == Library) "library" (iif (String.trim info == "") "untitled sheet" info)) ]
+                            [ H.tbody [] <|
+                                Array.toList <|
+                                    Array.indexedMap (\n_ row -> viewTableRow sheet doc sheet.stats pins extents grab cursors cols (n_ - 2) row) <|
+                                        Array.append (Array.repeat 3 Dict.empty) sortedRows
+                            , viewTableFooter trash sheet pins cols unfolded
+                            ]
+                        ]
+
+
 view : Model -> Browser.Document Msg
 view ({ sheet } as model) =
     let
         info =
             model.library |> Dict.get sheet.id |> Maybe.withDefault { name = "", tags = [], scratch = False, system = False, thumb = E.null, seen = "", trashed = False, starred = False, folder = "" }
 
-        stats =
-            sheet.stats
-
-        table =
-            resolveTable model
-
         content =
             H.div [ A.id "table-scroll", S.overflowAuto, S.height "100%", S.backgroundColor "#eee" ]
                 [ viewError model.error
-                , case table of
-                    Err "" ->
-                        H.div [ S.textAlignCenter, S.paddingRem 2, S.color "#666" ] [ text "loading" ]
-
-                    Err err ->
-                        H.p [] [ text err ]
-
-                    Ok { cols, rows } ->
-                        let
-                            sortedRows =
-                                filterAndSort model.search sheet cols rows
-
-                            -- What the filter keeps, a collapsed group still counted: the filter bar and the footers
-                            -- speak of the filter, not of the folds.
-                            unfolded =
-                                if Set.isEmpty sheet.collapsed then
-                                    sortedRows
-
-                                else
-                                    filterAndSort model.search { sheet | collapsed = Set.empty } cols rows
-
-                            doc =
-                                sheet.doc |> Result.withDefault Library
-
-                            pins =
-                                pinLeft sheet cols
-
-                            -- The ends of every shaded column, over the rows as
-                            -- drawn: sorted, filtered and searched, the way the
-                            -- totals line below them is.
-                            extents =
-                                cols
-                                    |> Array.toList
-                                    |> List.filterMap
-                                        (\col ->
-                                            -- `if` and not `iif`, which is
-                                            -- strict and would fold every
-                                            -- column's rows whether it is
-                                            -- shaded or not. `numericColumn`
-                                            -- because a shade word may arrive
-                                            -- on a text column from a document
-                                            -- this panel never wrote, and no
-                                            -- extent is what stops it drawing.
-                                            if Dict.member col.key sheet.shades && numericColumn col.typ then
-                                                columnExtent sortedRows col |> Maybe.map (Tuple.pair col.key)
-
-                                            else
-                                                Nothing
-                                        )
-                                    |> Dict.fromList
-
-                            -- Where the other tabs are, by drawn cell. Two peers on
-                            -- one cell: the later in the list shows.
-                            -- REVIEW: A cell is the sender's display coordinates. Alternative: send the document row and map back through displayYToDocY. It costs an inverse mapping per row, and removes the offset between peers with a different search, filter or sort.
-                            cursors =
-                                model.peers
-                                    |> List.filterMap (\peer -> peer.cell |> Maybe.map (\cell -> ( ( cell.x, cell.y ), peer.colour )))
-                                    |> Dict.fromList
-
-                            -- The row handle, only where a drop has an honest target.
-                            grab =
-                                (case doc of
-                                    Tab _ ->
-                                        True
-
-                                    _ ->
-                                        False
-                                )
-                                    && inDocumentOrder model.search sheet cols rows
-                        in
-                        case doc of
-                            Chart cfg ->
-                                viewChart cfg { cols = cols, rows = rows }
-
-                            Dashboard tiles ->
-                                viewDashboard tiles
-
-                            _ ->
-                                H.div []
-                                    [ iif (doc == Library) (viewGallery model) (text "")
-                                    , viewFilterBar sheet (Array.length unfolded) (Array.length rows)
-                                    , H.table [ A.onMouseLeave (CellHover (xy -1 -1)), A.attribute "role" "grid", A.attribute "aria-multiselectable" "true", A.attribute "aria-label" (iif (doc == Library) "library" (iif (String.trim info.name == "") "untitled sheet" info.name)) ]
-                                        [ H.tbody [] <|
-                                            Array.toList <|
-                                                Array.indexedMap (\n_ row -> viewTableRow sheet doc stats pins extents grab cursors cols (n_ - 2) row) <|
-                                                    Array.append (Array.repeat 3 Dict.empty) sortedRows
-                                        , viewTableFooter model.trash sheet pins cols unfolded
-                                        ]
-                                    ]
+                , Lazy.lazy7 viewTable sheet model.library model.codex model.freshness model.trash model.search model.peers
                 ]
 
         aside =

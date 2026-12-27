@@ -521,6 +521,10 @@ Deno.test("arranging a sheet writes the arrangement onto its columns", async () 
     () => doc.body.textContent?.includes("must be unique") ?? false,
   );
   assertEquals(checks, [], "two rows repeat a sku, so unique is refused");
+  const unique = () => all("input[aria-label='unique sku']")[0] as unknown as { checked: boolean };
+  assertEquals(unique().checked, false, "a refused rule leaves its box clear");
+  await click(all("input[aria-label='unique sku']")[0]);
+  assertEquals(unique().checked, false, "and so does the same refusal again");
   await click(all("input[aria-label='required sku']")[0]);
   await until(settle, "the required patch", () => checks.length === 1);
   assertEquals(checks.map((c) => [c.path, c.value]), [[[0, "0", "check"], { required: true }]]);
@@ -1104,6 +1108,14 @@ Deno.test("a sheet opens arranged the way it was left", async () => {
   }
   assertEquals((await opened(3, 1)).map((el) => el.tagName), ["SELECT"], "an option is still picked from the list");
   assertEquals((await opened(3, 2)).length, 0, "a boolean cell is its checkbox");
+  // Nobody answers the patches here, so both ticks are edits that the document never took.
+  const ticks = () => all("#table-scroll input[type='checkbox']") as unknown as { checked: boolean; click(): void }[];
+  for (let i = 0; i < ticks().length; i++) {
+    const before = ticks()[i].checked;
+    ticks()[i].click();
+    await settle();
+    assertEquals(ticks()[i].checked, before, "a box shows the document, not the click");
+  }
   assertEquals((await opened(3, 0)).map((el) => el.value), [""], "a null cell opens empty");
   assertEquals(await left(), [[[1, "0"], ""]], "and leaving it unchanged never stores the word NULL");
 });
