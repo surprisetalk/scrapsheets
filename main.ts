@@ -336,8 +336,10 @@ export const RATE_LIMIT_KEYS_MAX = 10_000;
 // or address, and that has never seen another query's rows.
 // NOTE: A worker per query. Alternative: one worker for all. It saves the start, about 0.1 s of CPU, but a query that
 // breaks out of the engine could then read and change the answers of every later one.
-// NOTE: A Web Worker. Alternative: a subprocess. It also survives a query that runs out of memory, but the server would
-// need the right to run programs. A worker of node:worker_threads ignores `permissions` and reads everything.
+// TODO: A query past its time is stopped, and one that runs out of memory ends alone.
+// 1. terminate() does not interrupt a worker that computes (Deno 2.9): it runs on until its query is done.
+// 2. Only a subprocess ends by a signal. The server then needs `--allow-run` for the deno program.
+// NOTE: A Web Worker. Alternative: a subprocess, as above. It costs the server the right to run programs. A worker of node:worker_threads ignores `permissions` and reads everything.
 export const isolated = (url: string) => new Worker(url, { type: "module", deno: { permissions: "none" } });
 const script = (text: string, type: string) => URL.createObjectURL(new Blob([text], { type }));
 // NOTE: The worker runs the source that this process read when it started. Alternative: the file's own URL. The server
@@ -362,7 +364,8 @@ const start = () => {
 let spare = start();
 
 // Each running query holds a second copy of its rows and the unit has 1 GB, so together they load no more than one query
-// may. Of those that wait, the account with the fewest running goes first, and then the oldest.
+// may. Of those that wait, the account with the fewest running goes first, and then the oldest. One engine is always left
+// to the other accounts.
 const ENGINES_MAX = 4;
 const WAITING_MAX = 100;
 type Turn = { who: string; loaded: number };
@@ -372,6 +375,7 @@ const admit = () => {
   const busy = (who: string) => [...running].filter((turn) => turn.who === who).length;
   while (waiting.size && running.size < ENGINES_MAX) {
     const [turn, enter] = [...waiting].reduce((a, b) => busy(b[0].who) < busy(a[0].who) ? b : a);
+    if (busy(turn.who) >= ENGINES_MAX - 1) return;
     const loaded = [...running].reduce((n, one) => n + one.loaded, turn.loaded);
     if (running.size && loaded > MAX_QUERY_ROWS) return;
     waiting.delete(turn);
@@ -397,6 +401,12 @@ export const evaluate = async (who: string, ask: Ask, ms = MAX_QUERY_MS): Promis
     });
   }
   const turn = { who, loaded: ask.loaded };
+  const leave = () => {
+    waiting.delete(turn);
+    running.delete(turn);
+    admit();
+  };
+  let work: Promise<unknown> = Promise.resolve();
   try {
     const entered = new Promise<void>((enter) => waiting.set(turn, enter));
     admit();
@@ -416,9 +426,11 @@ export const evaluate = async (who: string, ask: Ask, ms = MAX_QUERY_MS): Promis
       worker.postMessage(ask);
       // The worker has its copy, and a large sheet is not held twice. A profile still counts its rows.
       if (!ask.profiled) { for (const id in ask.docs) delete ask.docs[id]; }
+      const done = Promise.race([answer, broken]);
+      work = done.catch(() => {}).finally(() => worker.terminate());
       return await within(
         ms,
-        Promise.race([answer, broken]),
+        done,
         504,
         "This query ran longer than one request is allowed.",
         () => ({
@@ -428,13 +440,13 @@ export const evaluate = async (who: string, ask: Ask, ms = MAX_QUERY_MS): Promis
           Fix: "narrow the joins, or filter each @sheet in its own query sheet first",
         }),
       );
-    } finally {
-      worker.terminate();
+    } catch (err) {
+      if (!(err instanceof HTTPException)) worker.terminate();
+      throw err;
     }
   } finally {
-    waiting.delete(turn);
-    running.delete(turn);
-    admit();
+    // Past its time a query still computes, so it keeps its place until it is done.
+    work.then(leave);
   }
 };
 

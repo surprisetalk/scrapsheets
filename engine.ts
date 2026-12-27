@@ -1,5 +1,5 @@
-// Runs one query. main.ts starts this file with no permission and ends it after its one answer, so what a query leaves
-// behind dies with it.
+// Runs one query. main.ts starts this file with no permission and gives it one query, so no later query meets what
+// this one leaves behind.
 import ala from "alasql";
 import { applyWindows, explain, nearest, register, timed } from "./src/sql.mjs";
 

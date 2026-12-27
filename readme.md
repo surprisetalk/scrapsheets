@@ -733,13 +733,14 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   `checkParts()` refuses a semi or an anti join, and a right or an outer join after another join: AlaSQL answers them
   with wrong rows. `datediff()` counts whole months, quarters and years by the calendar, as `dateadd()` adds them.
 - On the server a query runs in `engine.ts`, a Web Worker with `permissions: "none"`, from the source that `main.ts`
-  read at its start. `evaluate()` in `main.ts` gives it the plan and the rows, takes one answer and ends it, at
-  `MAX_QUERY_MS` at the latest; one spare waits started. At most `ENGINES_MAX` run at once, over `MAX_QUERY_ROWS` rows
-  together. Of the waiting queries, the account with the fewest running goes first; one that waits `MAX_QUERY_MS` gets a
-  503, and one past `WAITING_MAX` of its account a 429. A query that runs out of memory still ends the server: a worker
-  shares its process, so the row and join caps are the guard, and one query over `MAX_QUERY_ROWS` wide rows comes near
-  the unit's 1 GB. `main.ts` never runs AlaSQL. The page runs a query on its own thread, where `confine()` is the only
-  guard.
+  read at its start. `evaluate()` in `main.ts` gives it the plan and the rows and takes one answer. At `MAX_QUERY_MS`
+  the caller gets a 504, but a busy worker runs on, and keeps its place, until its query is done: `terminate()` does not
+  interrupt it. One spare waits started. At most `ENGINES_MAX` run at once, over `MAX_QUERY_ROWS` rows together. Of the
+  waiting queries, the account with the fewest running goes first, and one account never holds the last engine; one that
+  waits `MAX_QUERY_MS` gets a 503, and one past `WAITING_MAX` of its account a 429. A query that runs out of memory
+  still ends the server: a worker shares its process, so the row and join caps are the guard, and one query over
+  `MAX_QUERY_ROWS` wide rows comes near the unit's 1 GB. `main.ts` never runs AlaSQL. The page runs a query on its own
+  thread, where `confine()` is the only guard.
 - Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; the
   arms of the statement's own `union all` add, and any other set operator multiplies; `range()` is refused; a `series()`
   counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its synonyms, one

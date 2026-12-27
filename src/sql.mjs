@@ -1282,8 +1282,8 @@ export const checkConstraints = (id, cols, rows, touched) => {
 //
 // A single-threaded engine cannot be preempted mid-query, so the only guard that
 // actually prevents a runaway is the one applied before the engine starts: cap
-// the rows loaded, not the time spent. On the server MAX_QUERY_MS ends the
-// worker that runs the query; the page has no such end.
+// the rows loaded, not the time spent. MAX_QUERY_MS bounds how long a caller
+// waits for an answer; the work itself still finishes in the background.
 //
 // Loaded rows are not the whole cost: a join walks the product of its inputs,
 // and a five-way self-join of a 200-row sheet is three hundred billion pairs
