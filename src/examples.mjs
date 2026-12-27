@@ -3319,8 +3319,8 @@ const QUERIES = {
   },
   // Cohort retention, with the cohort derived rather than stored: a customer
   // belongs to the month of their first order, which is a fact about the table.
-  // min_text() rather than min(), because min() compares numbers and Dates and
-  // drops a date held as text -- the column comes back empty.
+  // min_text() rather than min(), because min() compares numbers and whole
+  // instants and drops '2026-01-01' -- the column comes back empty.
   "query:cohort-retention": {
     name: "cohort retention",
     tags: ["demo", "retail", "query"],

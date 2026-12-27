@@ -2339,7 +2339,7 @@ Deno.test("a nested query that uses snippets re-runs when the snippet table chan
   spy.at.s = 1;
   assertEquals(await answer(engine, "select v from @query:mid"), [{ v: 11 }]);
 
-  docs.s = snippets(["v", "n + now() * 0"]);
+  docs.s = snippets(["v", "n + (now() - now())"]);
   spy.at.s = 2;
   await answer(engine, "select v from @query:mid");
   const before = spy.finds("t");

@@ -689,7 +689,15 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   zone's name keeps its instant. `register()` replaces AlaSQL's own date functions that read the host's zone (`year()`
   to `second()`, `dayofweek()`, `date()`, `now()`, `curdate()` and their synonyms, `dateadd()`, `datediff()`, a cast to
   a date), which answer a blank for a blank and refuse a text that is not a date. `dateadd()` and `datediff()` refuse a
-  unit they do not know. A date these answer is ISO as text.
+  unit they do not know. A date in a query is always text, spelled `2026-01-01T00:00:00.000Z`, never a JavaScript Date,
+  so AlaSQL's own operators compare, group, join and sort it. `written()` is the one speller: an invalid date is a
+  blank, and a year outside 0 to 9999 is refused, because its signed text does not sort. `date(a) - date(b)` is
+  milliseconds: `-` reads a whole ISO instant as its milliseconds. `date(a) + 1` is refused; write `dateadd(day, 1, a)`.
+  For the milliseconds of one date write `date(a) - date('1970-01-01')`: `*`, `/`, `%`, a sign, `round()`, `abs()`,
+  `Number()`, a cast to a number and a sum over a window refuse a date, and so does `<` between a date a call answers
+  and a number. Everything else reads a text, so write both sides of a comparison with a day as dates:
+  `date(a) <= date('2026-02-01')`, because `'2026-02-01'` sorts before that day's midnight. `min()` and `max()` take
+  numbers and whole instants, a number before any date, and drop any other text, `2026-01-01` included.
 - Business days: `weekday()` is the one definition, Monday to Friday in UTC, holidays included; `business_days()` counts
   through it. `nthWeekday(year, month, n)` answers the day of the nth weekday, from the end when n is negative, or null
   when the month holds fewer. `nextDue()` in `main.ts` is its only caller.
@@ -721,10 +729,9 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   by name, but inside an aggregate that row is skipped. Undefined is no blank to them: it is a misspelt column, a left
   join with no match or a missing `->` field, and stays refused. `toRecords()` gives null for an absent cell of a column
   the sheet has. A blank key joins nothing, though two empty texts are equal. `keyed()` in `confine()` spells the key of
-  a `using`, or of an `on` that is one equality, and there `2` pairs with `"2"`; anywhere else the two differ. Two dates
-  are equal when they are one instant. `checkParts()` refuses a semi or an anti join, and a right or an outer join after
-  another join: AlaSQL answers them with wrong rows. `datediff()` counts whole months, quarters and years by the
-  calendar, as `dateadd()` adds them.
+  a `using`, or of an `on` that is one equality, and there `2` pairs with `"2"`; anywhere else the two differ.
+  `checkParts()` refuses a semi or an anti join, and a right or an outer join after another join: AlaSQL answers them
+  with wrong rows. `datediff()` counts whole months, quarters and years by the calendar, as `dateadd()` adds them.
 - Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; the
   arms of the statement's own `union all` add, and any other set operator multiplies; `range()` is refused; a `series()`
   counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its synonyms, one
@@ -736,9 +743,9 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   holds it a superset of both engines'. `checkResultColumns()` turns a silent undefined column into an error;
   `nearest()` backs every "did you mean".
 - AlaSQL gotchas: a `group by` expression sees an empty row, so bin in a subquery first. A throw inside a from-clause
-  subquery is discarded; `formatQueryError()` restores it. `min()` / `max()` drop text. `total`, `store` and `class`
-  will not parse bare. A `min()` or `max()` of two or more arguments is the scalar, not the aggregate. Never patch
-  `src/alasql.mjs`; `deno task vendor` rebuilds it.
+  subquery is discarded; `formatQueryError()` restores it. `min()` / `max()` drop text that is not a whole date.
+  `total`, `store` and `class` will not parse bare. A `min()` or `max()` of two or more arguments is the scalar, not the
+  aggregate. Never patch `src/alasql.mjs`; `deno task vendor` rebuilds it.
 
 ### Frontend (`src/Main.elm`, `src/index.html`)
 
@@ -1151,19 +1158,6 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 ## TODO
 
 A queue, not a history. An item with one code site is a `TODO:` comment at that site.
-
-- TODO: You compare, group and join dates in a query, and every operator reads a date the same way.
-  1. The cause: `date()`, `dateadd()` and the cast answer a JavaScript Date, and AlaSQL compares two of those as
-     objects. `confine()` patches `=`, `in`, `case`, `union` and the join key one by one, and three patches in a row
-     broke another operator.
-  2. Make `read()` in `register()` answer ISO text, as `toRecords()` does. Text compares, groups, joins and sorts right
-     with no patch.
-  3. Keep `date(a) - date(b)` in milliseconds: give the `-` operator a case for two ISO texts. Keep `min()` and `max()`
-     of a date: aim them at `min_text()` and `max_text()`.
-  4. Delete `comparable()`, `alasql.utils.instants`, the `CaseValue` patch, the `iso` prototype and its `ms` field. The
-     date tests in `examples_test.ts` stay as they are.
-  5. Known until then: `nullif()` of two equal dates answers the date, and `= any (date(...), ...)` over a written list
-     matches nothing.
 
 - TODO: A query runs in a process that holds no secret, so a hole in the engine reaches nothing.
   1. Run `ala()` in a `Worker` with `deno: { permissions: "none" }`, which needs `--unstable-worker-options` in the

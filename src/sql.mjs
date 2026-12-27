@@ -127,12 +127,47 @@ const ISO = /^(\d{4})([-.]?)(\d\d)\2(\d\d)(?:[T ](\d\d:\d\d(?::\d\d(?:\.\d+)?)?)
 const ZONED = /(?:\d ?Z|\b(?:GMT|UTC?|[ECMP][SD]T)\b.*|:\d\d(?:\.\d+)?(?: ?[AP]M)? ?[-+]\d\d?(?::?\d\d)?)$/i;
 const instant = (text) => {
   const t = text.trim(), iso = ISO.exec(t);
-  if (iso) return new Date(`${iso[1]}-${iso[3]}-${iso[4]}T${iso[5] ?? "00:00"}Z`);
+  if (iso) return new Date(`${iso[1]}-${iso[3]}-${iso[4]}${iso[5] ? `T${iso[5]}Z` : ""}`);
   return new Date(ZONED.test(t) ? t : `${t} UTC`);
 };
 
+// Inside a query a date is this text and never a Date, so AlaSQL compares, groups, joins and sorts it right. A year past
+// 9999 or before 0 is spelled with a sign, which does not sort. A date that is not valid is a blank.
+// NOTE: Such a year is refused. Alternative: answer its signed text. It sorts before every other date.
+// NOTE: The digits come from tables. Alternative: toISOString(). It makes a query over dates up to twice as slow.
+const two = Array.from({ length: 100 }, (_, n) => String(n).padStart(2, "0"));
+const three = Array.from({ length: 1000 }, (_, n) => String(n).padStart(3, "0"));
+const written = (fn, d) => {
+  const year = d.getUTCFullYear();
+  if (Number.isNaN(year)) return null;
+  if (year < 0 || year > 9999) {
+    throw fail(
+      `${fn}() answer`,
+      "a date in the years 0 to 9999",
+      d.toISOString(),
+      "add fewer units, or check the date it starts from",
+    );
+  }
+  const day = `${two[Math.floor(year / 100)]}${two[year % 100]}-${two[d.getUTCMonth() + 1]}-${two[d.getUTCDate()]}`;
+  const time = `${two[d.getUTCHours()]}:${two[d.getUTCMinutes()]}:${two[d.getUTCSeconds()]}`;
+  return `${day}T${time}.${three[d.getUTCMilliseconds()]}Z`;
+};
+const INSTANT = /^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?Z$/;
+
+const isDate = (v) => typeof v === "string" && INSTANT.test(v);
+// As a number a date's text is NaN, which a query shows as a blank.
+const number = (fn, v) => {
+  if (!isDate(v)) return v;
+  throw fail(
+    fn,
+    "a number",
+    show(v),
+    "for its milliseconds write date(a) - date('1970-01-01'), and move it with dateadd()",
+  );
+};
+
 const date = (fn, v) => {
-  const d = v instanceof Date ? v : typeof v === "number" ? new Date(v) : instant(str(fn, "date", v));
+  const d = typeof v === "number" ? new Date(v) : instant(str(fn, "date", v));
   if (Number.isNaN(d.getTime())) {
     throw fail(
       `${fn}() date`,
@@ -1018,12 +1053,9 @@ export const numericType = (type) => NUMERIC_TYPES.includes(type) || MONEY_SHAPE
 // the engine as a string. Read off the JSON shape rather than listed beside
 // COLUMN_TYPES -- a second list is exactly how "pct" happened.
 //
-// `date` and `timestamp` are in. min() compares a Date, and a cell is never
-// one: nothing coerces a date column, so it arrives as the ISO string the
-// document holds, and `min(due)` -- the commonest min() a spreadsheet has --
-// dropped its column like any other text. ISO 8601 sorts lexicographically, so
-// comparing it as text is the same order, and the alternative on offer is no
-// answer at all.
+// `date` and `timestamp` are in. min() reads a date only as the whole text date()
+// answers, and a cell may hold '2026-01-01', which it would drop. ISO 8601 sorts
+// lexicographically, so comparing it as text is the same order.
 //
 // `bool` is out: its cells are not strings, and turning min(flag) into "false"
 // would be a new wrong answer in place of an old one.
@@ -2107,7 +2139,7 @@ const winCompare = (a, b) => {
 
 const winNum = (fn, v) => {
   if (absent(v)) return null;
-  const n = typeof v === "string" ? Number(v) : v instanceof Date ? v.getTime() : v;
+  const n = typeof v === "string" ? Number(number(`${fn}()`, v)) : v;
   if (typeof n !== "number" || !Number.isFinite(n)) {
     throw new Error(explain(`${fn}() over a window received a value it cannot add up.`, {
       Expected: "a number or a blank",
@@ -3503,37 +3535,63 @@ const confine = (alasql) => {
     part instanceof yy.StringValue || part instanceof yy.NumValue || part instanceof yy.LogicValue ||
     part instanceof yy.NullValue ||
     (part instanceof yy.UniOp && part.op === "-" && part.right instanceof yy.NumValue);
-  // Two Dates are two objects, so an equality reads each as its ISO text, and an invalid one as NaN, which equals nothing.
-  const { getValueOf } = alasql.utils;
-  alasql.utils.getValueOf = (v) => v instanceof Date ? v.toJSON() ?? NaN : getValueOf(v);
-  alasql.utils.instants = (rows) => alasql.utils.flatArray(rows).map(alasql.utils.getValueOf);
-  const equalities = ["=", "<>", "!=", "IN", "NOT IN"];
-  const comparable = (part) =>
-    literal(part) ? part : { toJS: (...at) => `alasql.utils.getValueOf(${part.toJS(...at)})` };
-  alasql.utils.within = (value, set, want) => {
-    const v = alasql.utils.getValueOf(value);
-    return v === null || v === undefined || Number.isNaN(v) ? undefined : set.has(v) === want;
+  const none = (v) => v === null || v === undefined || Number.isNaN(v);
+  alasql.utils.within = (v, set, want) => none(v) ? undefined : set.has(v) === want;
+  // Two dates subtract to milliseconds. A date and a number would add to a text that is neither.
+  const ms = (v) => isDate(v) ? Date.parse(v) : v;
+  alasql.utils.number = number;
+  alasql.utils.minus = (a, b) => none(a) || none(b) ? undefined : ms(a) - ms(b);
+  alasql.utils.plus = (a, b) => {
+    if (none(a) || none(b)) return undefined;
+    if (typeof a !== typeof b && (isDate(a) || isDate(b))) {
+      throw fail(
+        "+",
+        "two numbers or two texts",
+        `${show(a)} and ${show(b)}`,
+        "move a date with dateadd(), e.g. dateadd(day, 1, created_at)",
+      );
+    }
+    return a + b;
   };
+  // NOTE: A date that a call answers has no order with a number, and says so. Two bare cells of the two kinds are only
+  // not in order. Alternative: refuse those too. One date in a key and value sheet would then void `value > 5`.
+  alasql.utils.paired = (op, a, ...others) => {
+    for (const b of others) {
+      if ((isDate(a) && typeof b === "number") || (typeof a === "number" && isDate(b))) {
+        throw fail(
+          op,
+          "two dates or two numbers",
+          `${show(a)} and ${show(b)}`,
+          "read the number as a date with date(ms), or write both as dates",
+        );
+      }
+    }
+    return a;
+  };
+  const called = (part) => part instanceof yy.FuncValue || part instanceof yy.Convert;
   yy.Op.prototype.toJS = function (...at) {
-    const { left, right, allsome } = this, listing = this.op === "IN" || this.op === "NOT IN";
-    if (listing && Array.isArray(right) && right.length) {
+    const { left, right, op } = this, js = (part) => part.toJS(...at);
+    if ((op === "IN" || op === "NOT IN") && Array.isArray(right) && right.length) {
       const set = right.every(literal)
         ? `alasql.sets[${
           alasql.sets.push(new Set(right.map((part) => part instanceof yy.UniOp ? -part.right.value : part.value))) - 1
         }]`
-        : `new Set([${right.map((part) => comparable(part).toJS(...at)).join(",")}])`;
-      return `alasql.utils.within(${left.toJS(...at)},${set},${this.op === "IN"})`;
+        : `new Set([${right.map(js).join(",")}])`;
+      return `alasql.utils.within(${js(left)},${set},${op === "IN"})`;
     }
-    if (equalities.includes(this.op) && right instanceof yy.Select && (listing || allsome)) {
-      // The rows of the subquery are read as the left side is. Any other operator needs its Dates as they are.
-      return toJS.apply(new yy.Op({ ...this, left: { toJS: () => "LEFT" } }), at)
-        .replaceAll("utils.flatArray", "utils.instants").replaceAll("LEFT", () => comparable(left).toJS(...at));
+    if (op === "-" || op === "+") return `alasql.utils.${op === "-" ? "minus" : "plus"}(${js(left)},${js(right)})`;
+    if (op === "*" || op === "/" || op === "%") {
+      const read = (part) =>
+        literal(part) ? part : { toJS: () => `alasql.utils.number(${JSON.stringify(op)},${js(part)})` };
+      return toJS.apply(new yy.Op({ ...this, left: read(left), right: read(right) }), at);
     }
-    if (equalities.includes(this.op) && !Array.isArray(right))
-      return toJS.apply(new yy.Op({ ...this, left: comparable(left), right: comparable(right) }), at);
-    if (this.op !== "->") return toJS.apply(this, at);
-    const js = (part) => typeof part === "object" ? part.toJS(...at) : JSON.stringify(part);
-    return `alasql.utils.arrow(${js(this.left)},${js(this.right)})`;
+    const others = /BETWEEN/.test(op) ? [this.right1, this.right2] : [right];
+    if (/^[<>]=?$|BETWEEN/.test(op) && !this.allsome && [left, ...others].some(called)) {
+      const first = { toJS: () => `alasql.utils.paired(${[JSON.stringify(op), js(left), ...others.map(js)]})` };
+      return toJS.apply(new yy.Op({ ...this, left: first }), at);
+    }
+    if (op !== "->") return toJS.apply(this, at);
+    return `alasql.utils.arrow(${js(left)},${typeof right === "object" ? js(right) : JSON.stringify(right)})`;
   };
   // AlaSQL joins a grouped term's name to its compiled text with a tab, then compiles what follows the first tab. A text
   // spells its tab as an escape in both, and checkParts refuses one in a name.
@@ -3545,34 +3603,29 @@ const confine = (alasql) => {
   }
   // AlaSQL finds a joined row by its key's text in a plain object: a blank key would match a blank one, and the word
   // constructor would match a function. So a key starts with =, and a blank one is a word that the other side lacks.
-  const none = (v) => v === null || v === undefined || Number.isNaN(v);
   const text = (v) => typeof v === "object" ? JSON.stringify(v) : v;
   const keyed = (source, left, right) => {
     const key = (read, side) =>
       read && ((...at) => {
-        const v = alasql.utils.getValueOf(read(...at));
+        const v = read(...at);
         return none(v) ? side : `=${text(v)}`;
       });
     source.onleftfn = key(left, "left");
     source.onrightfn = key(right, "right");
   };
   // To join `from a, b`, AlaSQL looks the rows of one sheet up by an equality of the where with another. It finds a column
-  // only bare or under an operator, so one inside a call, brackets, a sign or a case would be read too early. An equality
-  // that names one sheet is left to the where: AlaSQL's early test of it takes two Dates for two objects.
+  // only bare or under an operator, so one inside a call, brackets, a sign or a case would be read too early.
   const { compileWhereJoins } = yy.Select.prototype;
   const visible = (part) =>
     literal(part) || (part instanceof yy.Column && !!part.tableid) ||
     (part instanceof yy.Op && visible(part.left) && visible(part.right));
   yy.Select.prototype.compileWhereJoins = function (query) {
     const kept = [];
-    const columns = (part) =>
-      part instanceof yy.Column || (part instanceof yy.Op && (columns(part.left) || columns(part.right)));
     for (const left = [this.where?.expression]; left.length;) {
       const part = left.pop();
       if (!(part instanceof yy.Op)) continue;
       if (part.op === "AND") left.push(part.right, part.left);
-      else if (part.op === "=" && [part.left, part.right].every((side) => visible(side) && columns(side)))
-        kept.push(part);
+      else if (part.op === "=" && visible(part)) kept.push(part);
     }
     // A row that a left join did not match has no cells yet when this test runs.
     if (!kept.length || query.sources.some(({ joinmode }) => joinmode && joinmode !== "INNER")) return;
@@ -3599,7 +3652,7 @@ const confine = (alasql) => {
         const cells = (sheets) => (p) => {
           const rows = sheets.map(({ alias, tableid }) => p[alias || tableid]);
           const parts = using.map(({ columnid }) =>
-            alasql.utils.getValueOf(rows.find((row) => row && Object.hasOwn(row, columnid))?.[columnid])
+            rows.find((row) => row && Object.hasOwn(row, columnid))?.[columnid]
           );
           return parts.some(none) ? null : JSON.stringify(parts.map((v) => String(text(v))));
         };
@@ -3611,13 +3664,9 @@ const confine = (alasql) => {
   const sign = yy.UniOp.prototype.toJS;
   yy.UniOp.prototype.toJS = function (...at) {
     if (this.op !== "-" && this.op !== "+") return sign.apply(this, at);
-    return `(y=(${this.right.toJS(...at)}),y===undefined?y:y===null||y===""?null:${this.op}y)`;
-  };
-  const branch = yy.CaseValue.prototype.toJS;
-  yy.CaseValue.prototype.toJS = function (...at) {
-    if (!this.expression) return branch.apply(this, at);
-    const whens = this.whens.map((one) => ({ ...one, when: comparable(one.when) }));
-    return branch.apply(new yy.CaseValue({ ...this, expression: comparable(this.expression), whens }), at);
+    return `(y=alasql.utils.number("${this.op}",${
+      this.right.toJS(...at)
+    }),y===undefined?y:y===null||y===""?null:${this.op}y)`;
   };
   // Our own functions refuse a blank by name. Inside an aggregate that row has no value, so it is skipped.
   const call = yy.FuncValue.prototype.toJS;
@@ -3663,12 +3712,12 @@ export const register = (alasql) => {
   // AlaSQL's own answer 0, 1 or the word null for a blank, or crash on it. A 0 for a blank is a wrong minimum.
   const none = (v) => v === undefined ? undefined : null;
   const missing = (v) => v === null || v === undefined;
-  const known = (blank, functions) => {
+  const known = (blank, functions, read = (_, v) => v) => {
     for (const [name, run] of Object.entries(functions)) {
       delete alasql.stdlib[name];
       std[name] = (...args) => {
         const at = args.findIndex(blank);
-        return at < 0 ? run(...args) : none(args[at]);
+        return at < 0 ? run(...args.map((v) => read(`${name.toLowerCase()}()`, v))) : none(args[at]);
       };
     }
   };
@@ -3682,7 +3731,13 @@ export const register = (alasql) => {
     INTERVAL: std.INTERVAL,
     POWER: Math.pow,
     SQRT: Math.sqrt,
-  });
+  }, number);
+  // AlaSQL's own keep the last of a value and a blank.
+  const best = (op) => (...args) => `[${args}].reduce((a, b) => b === null ? a : a === null ? b : a ${op} b ? a : b)`;
+  alasql.stdlib.MAX = alasql.stdlib.GREATEST = best(">");
+  alasql.stdlib.MIN = alasql.stdlib.LEAST = best("<");
+  const round = alasql.stdlib.ROUND;
+  alasql.stdlib.ROUND = (n, ...digits) => round(`alasql.utils.number("round()",${n})`, ...digits);
   // To these an empty text is a value: its length is 0.
   const lower = (s) => String(s).toLowerCase(), upper = (s) => String(s).toUpperCase(), length = (s) => s.length;
   const part = (s, from, count) => s.substr(from - 1, count);
@@ -3704,7 +3759,7 @@ export const register = (alasql) => {
     UCASE: upper,
     UPPER: upper,
   });
-  fn.Number = (v) => absent(v) ? none(v) : Number(v);
+  fn.Number = (v) => absent(v) ? none(v) : Number(number("Number()", v));
   fn.String = (v) => missing(v) ? v : String(v);
 
   // AlaSQL ships these uppercase only, so `select var(x)` fails with
@@ -3717,16 +3772,22 @@ export const register = (alasql) => {
   const collect = (finish) => (v, acc, stage) => stage === 1 ? [v] : stage === 2 ? (acc.push(v), acc) : finish(acc);
   const running = (first, next) => (v, acc, stage) => stage === 1 ? first(v) : stage === 2 ? next(acc, v) : acc;
 
-  // min() and max() compare numbers, bigints and dates. Text answers undefined, never null, which is how
-  // checkResultColumns knows to point at min_text() and max_text(): these compare as text.
+  // min() and max() compare numbers, bigints and whole dates, a number before any date. Other text answers undefined, never
+  // null, which is how checkResultColumns knows to point at min_text() and max_text(): these compare as text.
   const extreme = (read, better) =>
     running(read, (acc, v) => {
       const val = read(v);
       return acc === undefined || (val !== undefined && better(val, acc)) ? val : acc;
     });
-  const ordered = (v) => typeof v === "number" || typeof v === "bigint" || v instanceof Date ? v : undefined;
-  aggr.MIN = extreme(ordered, (a, b) => a < b);
-  aggr.MAX = extreme(ordered, (a, b) => a > b);
+  // Only one spelling sorts as text: the 24 characters date() answers.
+  const ordered = (v) => {
+    if (typeof v === "number" || typeof v === "bigint") return v;
+    if (!isDate(v)) return undefined;
+    return v.length === 24 ? v : written("min", new Date(v));
+  };
+  const before = (a, b) => (typeof a === "string") === (typeof b === "string") ? a < b : typeof b === "string";
+  aggr.MIN = extreme(ordered, before);
+  aggr.MAX = extreme(ordered, (a, b) => before(b, a));
   aggr.min_text = aggr.MIN_TEXT = extreme(String, (a, b) => a < b);
   aggr.max_text = aggr.MAX_TEXT = extreme(String, (a, b) => a > b);
 
@@ -3736,7 +3797,7 @@ export const register = (alasql) => {
     a === undefined || b === undefined ? undefined : typeof a === typeof b ? a + b : BigInt(a) + BigInt(b);
   const summing = (read) => running(read, (acc, v) => plus(acc, read(v)));
   aggr.SUM = summing(numeric);
-  aggr.TOTAL = summing((v) => numeric(v) ?? (v instanceof Date ? 0 : Number(v) || 0));
+  aggr.TOTAL = summing((v) => numeric(v) ?? (Number(v) || 0));
   aggr.COUNT = running(() => 1, (n) => n + 1);
   aggr.AVG = (v, acc, stage) => {
     if (stage === 3) return typeof acc.sum === "bigint" ? acc.sum / BigInt(acc.n) : acc.sum && acc.sum / acc.n;
@@ -4725,19 +4786,10 @@ export const register = (alasql) => {
 
   // Dates, all UTC. AlaSQL's own keep their names and answers, read through date(). A blank answers a blank.
   const { CONVERT, DATE_ADD, DATE_SUB } = std;
-  // As text a date is its ISO spelling, never the host's zone. On a prototype, so `->` cannot read the function.
-  const iso = Object.create(Date.prototype, {
-    toString: {
-      value() {
-        return this.toJSON() ?? "Invalid Date";
-      },
-    },
-  });
   const read = (name, v, answer) => {
     if (absent(v)) return none(v);
-    const got = answer(date(name.toLowerCase(), v));
-    // A union, an except and an intersect compare two objects by their fields, and a bare Date has none.
-    return got instanceof Date ? Object.assign(Object.setPrototypeOf(got, iso), { ms: got.getTime() }) : got;
+    const fn = name.toLowerCase(), got = answer(date(fn, v));
+    return got instanceof Date ? written(fn, got) : got;
   };
   const parts = {
     YEAR: (d) => d.getUTCFullYear(),
@@ -4752,7 +4804,7 @@ export const register = (alasql) => {
     DATE: (d) => d,
   };
   for (const [name, part] of Object.entries(parts)) std[name] = (v) => read(name, v, part);
-  std.NOW = std.GETDATE = std.CURRENT_TIMESTAMP = () => new Date().toISOString().slice(0, -1).replace("T", " ");
+  std.NOW = std.GETDATE = std.CURRENT_TIMESTAMP = () => new Date().toISOString();
   std.CURDATE = std.CURRENT_DATE = () => new Date().toISOString().slice(0, 10);
   const counted = (name, unit, eg, n, answer) => {
     if (absent(n)) return none(n);
@@ -4793,18 +4845,20 @@ export const register = (alasql) => {
   };
   std.CONVERT = (v, to) => {
     const type = to.dbtypeid?.toUpperCase();
-    if (!["DATE", "DATETIME", "DATETIME2"].includes(type))
-      return missing(v) || (absent(v) && !/CHAR|STRING|TEXT/.test(type)) ? none(v) : CONVERT(v, to);
+    if (!["DATE", "DATETIME", "DATETIME2"].includes(type)) {
+      const text = /CHAR|STRING|TEXT/.test(type);
+      return missing(v) || (absent(v) && !text) ? none(v) : CONVERT(text ? v : number("cast()", v), to);
+    }
     return read("cast", v, (d) => {
-      const text = d.toISOString().slice(0, -1).replace("T", " ").replaceAll("-", ".");
+      const text = written("cast", d).slice(0, -1).replace("T", " ").replaceAll("-", ".");
       return type === "DATE" ? text.slice(2, 10) : text;
     });
   };
-  fn.date_trunc = (u, ts) => truncate(unit("date_trunc", u), date("date_trunc", ts)).toISOString();
+  fn.date_trunc = (u, ts) => written("date_trunc", truncate(unit("date_trunc", u), date("date_trunc", ts)));
   fn.date_add = (u, n, ts) => {
     if (typeof n !== "number")
       throw fail("date_add() argument 2", "a number of units", show(n), "e.g. date_add('day', 7, created_at)");
-    return shift(unit("date_add", u), n, date("date_add", ts)).toISOString();
+    return written("date_add", shift(unit("date_add", u), n, date("date_add", ts)));
   };
   fn.date_diff = (u, a, b) => diff(unit("date_diff", u), date("date_diff", a), date("date_diff", b));
   fn.iso_week = (ts) => {

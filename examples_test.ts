@@ -642,6 +642,17 @@ Deno.test("a window reads its rows in proportion to them, ties and running frame
     assert(reads < 100 * n, `${w.alias} read ${reads} cells over ${n} rows`);
     const last = { a: n, b: n, c: 4, d: n * (n - 1) / 2, e: (n - 1) / 2, f: n, g: 0, h: n - 1, j: n - 1 }[w.alias];
     if (last !== undefined) assertEquals(data[n - 1][w.alias], last, w.alias);
+    if (["d", "e", "i"].includes(w.alias)) {
+      const dates = source.map(() =>
+        Object.fromEntries([...w.hidden.args, ...w.hidden.order].map((key) => [key, "2026-01-01T00:00:00.000Z"]))
+      ) as Row[];
+      assertThrows(
+        () => applyWindows({ columns: [], data: dates }, { ...plan, windows: [w] }, () => []),
+        Error,
+        "date('1970-01-01')",
+        w.alias,
+      );
+    }
   }
 });
 
@@ -1065,7 +1076,7 @@ Deno.test("a query reads the same dates whatever zone its host is in, in both en
           zone,
           new Date(2026, 0, 1).getTimezoneOffset(),
           ...JSON.parse(Deno.args[0]).map((sql) => ask(sql).v),
-          ...[hour.n, hour.g, hour.c].map((v) => Math.abs(Date.parse(v.replace(" ", "T") + "Z") - Date.now()) < 60000),
+          ...[hour.n, hour.g, hour.c].map((v) => Math.abs(Date.parse(v) - Date.now()) < 60000),
           ...[hour.d, hour.e].map((v) => Date.now() - Date.parse(v) < 86460000 && Date.now() >= Date.parse(v)),
         ]);
       }
@@ -1191,7 +1202,7 @@ Deno.test("a join never pairs two blank keys, and reads any word as a key, in bo
       const got = (engine(`select a.i as l, b.i as r from ${from}`, rows()) as { data: Row[] }).data;
       assertEquals(got.map(({ l, r }) => [l ?? null, r ?? null]), want, `${name}: ${from}`);
     }
-    const at = (ms: number, i: number) => ({ i, t: new Date(`2026-01-01T00:00:00.${ms}Z`) });
+    const at = (ms: number, i: number) => ({ i, t: `2026-01-01T00:00:00.${ms}Z` });
     const instants = [[at(100, 1), at(900, 2)], [at(100, 1), at(900, 2)]];
     for (const on of ["a.t = b.t", "date(a.t) = b.t"]) {
       const got = (engine(`select a.i, b.i as j from ? a join ? b on ${on}`, instants) as { data: Row[] }).data;
@@ -1214,7 +1225,7 @@ Deno.test("a join never pairs two blank keys, and reads any word as a key, in bo
       assertThrows(() => engine(`select a.i from ${from}`, three), Error, "A query cannot hold", `${name}: ${from}`);
     }
     // Two dates are equal when they are one instant, wherever they are compared, and an invalid one equals nothing.
-    const day = (i: number, d: string) => ({ i, k: 1, d, t: new Date(d) });
+    const day = (i: number, d: string) => ({ i, k: 1, d, t: `${d}T00:00:00.000Z` });
     const days = () => [[day(1, "2026-01-01"), day(2, "2026-01-02")], [day(1, "2026-01-01"), day(3, "2026-01-03")]];
     for (
       const [from, want] of [
@@ -1247,6 +1258,15 @@ Deno.test("a join never pairs two blank keys, and reads any word as a key, in bo
         ["select i from ? where i in (2, dateadd(year, 999999, d))", [2]],
         ["select i from ? where i in (1, case when i = 1 then null else 2 end)", [1, 2]],
         ["select case date(d) when date('2026-01-02') then 2 else 0 end as i from ?", [0, 2]],
+        ["select i from ? where nullif(date(d), date('2026-01-02')) is null = true", [2]],
+        ["select i from ? where date(d) = any (date('2026-01-02'), date('2026-01-09'))", [2]],
+        ["select i from ? where date(d) >= '2026-01-02T00:00:00.000Z'", [2]],
+        ["select i from ? order by date(d) desc, i", [2, 1]],
+        ["select i from ? order by dateadd(year, 999999, d), i", [1, 2]],
+        ["select z - date('2026-01-01') as i from (select max(date(d)) as z from ?)", [86400000]],
+        ["select max(z) - min(z) as i from (select date(d) as z from ?)", [86400000]],
+        ["select min(case when i = 2 then 5 else date(d) end) as i from ?", [5]],
+        ["select min(case when i = 1 then 5 else date(d) end) as i from ?", [5]],
       ] as [string, number[]][]
     ) {
       const got = (engine(code, [days()[0], days()[0]]) as { data: Row[] }).data;
@@ -1257,6 +1277,56 @@ Deno.test("a join never pairs two blank keys, and reads any word as a key, in bo
       const dates = got.data.map(({ d }) => new Date(d as Date).toISOString().slice(0, 10)).sort();
       assertEquals(dates, want.map((n) => `2026-01-0${n}`), `${name}: ${op}`);
     }
+    // A date and a number make no date and no text, and a year with a sign does not sort.
+    for (const call of ["date(d) + 1", "1 + date(d)", "dateadd(year, 9000, d)", "date_add('year', -3000, d)"])
+      assertThrows(() => engine(`select ${call} from ?`, days()), Error, "Expected:", `${name}: ${call}`);
+    // A column of whole instants in two spellings has one least and one greatest.
+    const mixed = ["2026-01-05T10:00:00Z", "2026-01-06T10:00:00.250Z", "2026-01-07T10:00:00Z"].map((s) => ({ s }));
+    assertEquals(
+      engine("select min(s) as v, max(s) as w from ?", [mixed]).data,
+      [{ v: "2026-01-05T10:00:00.000Z", w: "2026-01-07T10:00:00.000Z" }],
+      name,
+    );
+    // The greatest of a value and a blank is the value, in any order.
+    for (const pair of ["date(d), n", "n, date(d)"]) {
+      for (const fn of ["greatest", "least", "max", "min"]) {
+        assertEquals(
+          engine(`select ${fn}(${pair}) as v from ?`, [[{ d: "2026-01-01", n: null }]]).data,
+          [{ v: "2026-01-01T00:00:00.000Z" }],
+          `${name}: ${fn}(${pair})`,
+        );
+      }
+    }
+    assertEquals(engine("select i from ? where date(d) > now() or now() - date(d) < 0", [days()[0]]).data, [], name);
+    // Between a date and a number there is no order.
+    for (const test of ["date(d) > 5", "5 < date(d)", "date(d) between 0 and 5", "date(d) <= i"])
+      assertThrows(() => engine(`select i from ? where ${test}`, [days()[0]]), Error, "date(ms)", `${name}: ${test}`);
+    // A date is no number, and says so. Its milliseconds are a subtraction.
+    for (
+      const sum of [
+        "date(d) / 1000",
+        "2 * date(d)",
+        "date(d) % 7",
+        "-date(d)",
+        "abs(date(d))",
+        "round(date(d))",
+        "Number(date(d))",
+        "cast(date(d) as int)",
+        "cast(date(d) as float)",
+      ]
+    ) {
+      assertThrows(
+        () => engine(`select ${sum} as v from ?`, [days()[0]]),
+        Error,
+        "date('1970-01-01')",
+        `${name}: ${sum}`,
+      );
+    }
+    assertEquals(
+      engine("select (date(d) - date('1970-01-01')) / 1000 as v from ? where i = 1", [days()[0]]).data,
+      [{ v: Date.UTC(2026, 0, 1) / 1000 }],
+      name,
+    );
     // AlaSQL marks each row of a right join that it matched, and the mark is no column.
     const marked = "select * from ? a right join ? b on a.k = b.k";
     assertEquals(
@@ -1604,7 +1674,7 @@ Deno.test("every aggregate skips a blank and keeps a 0, over a column, a call an
     ["Number(x)", (x) => x],
     ["String(x)", String],
     ["dateadd(day, x, '2026-01-01')", (x) => new Date(Date.UTC(2026, 0, 1 + x))],
-    ["date_add('month', x, '2026-01-01')", (x) => new Date(Date.UTC(2026, x, 1)).toISOString()],
+    ["date_add('month', x, '2026-01-01')", (x) => new Date(Date.UTC(2026, x, 1))],
     ["DATE_ADD('2026-01-01', x)", (x) => new Date(Date.UTC(2026, 0, 1) + x)],
     ["subdate('2026-01-01', x)", (x) => new Date(Date.UTC(2026, 0, 1) - x)],
     house("haversine_km", 1, 1, 1),
