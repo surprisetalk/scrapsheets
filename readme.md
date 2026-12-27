@@ -1152,6 +1152,19 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 
 A queue, not a history. An item with one code site is a `TODO:` comment at that site.
 
+- TODO: You compare, group and join dates in a query, and every operator reads a date the same way.
+  1. The cause: `date()`, `dateadd()` and the cast answer a JavaScript Date, and AlaSQL compares two of those as
+     objects. `confine()` patches `=`, `in`, `case`, `union` and the join key one by one, and three patches in a row
+     broke another operator.
+  2. Make `read()` in `register()` answer ISO text, as `toRecords()` does. Text compares, groups, joins and sorts right
+     with no patch.
+  3. Keep `date(a) - date(b)` in milliseconds: give the `-` operator a case for two ISO texts. Keep `min()` and `max()`
+     of a date: aim them at `min_text()` and `max_text()`.
+  4. Delete `comparable()`, `alasql.utils.instants`, the `CaseValue` patch, the `iso` prototype and its `ms` field. The
+     date tests in `examples_test.ts` stay as they are.
+  5. Known until then: `nullif()` of two equal dates answers the date, and `= any (date(...), ...)` over a written list
+     matches nothing.
+
 - TODO: A query runs in a process that holds no secret, so a hole in the engine reaches nothing.
   1. Run `ala()` in a `Worker` with `deno: { permissions: "none" }`, which needs `--unstable-worker-options` in the
      `serve` task. `confine()` stays: it is the only guard on the page.
