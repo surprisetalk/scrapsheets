@@ -17,6 +17,7 @@ import {
   CODEX_PREVIEW_MAX,
   DSN_KEEP,
   errorLogged,
+  evaluate,
   flushFolds,
   flushWebhooks,
   HOOK_BYTES_PER_WINDOW,
@@ -28,6 +29,7 @@ import {
   hookSign,
   HOST_GAP_MS,
   hostDue,
+  keepGrades,
   LICENSES,
   LOG_EVERY_MS,
   netDue,
@@ -53,7 +55,7 @@ import {
   webhookTimer,
 } from "./main.ts";
 import type { Alert, Col, NetHttp, Query, Sheet, Table } from "./main.ts";
-import { cohortSql, MAX_NAMES, MAX_QUERY_ROWS, MAX_REF_DEPTH } from "./src/sql.mjs";
+import { cohortSql, MAX_NAMES, MAX_QUERY_MS, MAX_QUERY_ROWS, MAX_REF_DEPTH } from "./src/sql.mjs";
 import examplesSql from "./examples.sql" with { type: "text" };
 import {
   boot,
@@ -5008,6 +5010,11 @@ Deno.test(async function allTests(t) {
       values ('net-hook:errors', 'GET', 'boom', '{"status":500,"path":"/boom"}'::jsonb)
     `;
     assert((await status())["No request failed with a 5xx in the past hour."]["0"] < 1);
+    // The server grades itself each minute, and a check reads that. A result that nobody renewed is not an answer.
+    const kept = { "stored": { "0": 1 } };
+    keepGrades(kept, Date.now());
+    assertEquals(await (await app.request("/status")).json(), kept);
+    keepGrades(kept, Date.now() - 180_001);
     const res = await app.request("/status");
     assertEquals(res.status, 503);
     // Public, because an uptime check carries no bearer token, and grades only.
@@ -5677,6 +5684,43 @@ Deno.test(async function allTests(t) {
     assertEquals((await deliver(hook_id, `{"x":1}`)).status, 200, "the signed delivery is stored");
     await pollAlertOnce(() => Promise.resolve("sent"), Date.now());
     assertEquals(await runs(hookAlert_id), 2, "a stored delivery runs the alert that reads it");
+
+    // A server too busy for the query says nothing about the alert: no run is recorded, and the next tick takes it.
+    assertEquals((await deliver(hook_id, `{"x":2}`)).status, 200);
+    const table = "SHEET('table:t')";
+    const endless = {
+      plan: {
+        sql: `select count(*) as n from ${table} a, ${table} b, ${table} c where a.x + b.x + c.x < 0`,
+        windows: [],
+        qualify: null,
+        limit: null,
+        offset: 0,
+      },
+      docs: { "table:t": Array.from({ length: 3000 }, (_, x) => ({ x })) },
+      loaded: 3000,
+      profiled: false,
+    };
+    const hogs = ["hog-a", "hog-b"].map((who) =>
+      evaluate(who, undefined, { ...endless, docs: { ...endless.docs } }, 600_000).catch(() => {})
+    );
+    const realTimeout = globalThis.setTimeout;
+    const at = Date.now();
+    // Its turn never comes, so the wait for it may as well be over at once.
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => realTimeout(fn, ms === MAX_QUERY_MS ? 0 : ms)) as never;
+    try {
+      const refused = await pollAlert(hookAlert_id, () => Promise.resolve("sent"), at).catch((err) => err);
+      assertEquals(refused?.status, 503, String(refused));
+      assert(String(refused.message).includes("busy with other queries"), refused.message);
+      assertEquals(await runs(hookAlert_id), 2, "a run that never started is not recorded");
+    } finally {
+      globalThis.setTimeout = realTimeout;
+      const { stdout } = await new Deno.Command("pgrep", { args: ["-P", String(Deno.pid)] }).output();
+      const engines = new TextDecoder().decode(stdout).trim().split("\n").filter(Boolean);
+      for (const pid of engines) await new Deno.Command("kill", { args: ["-9", pid], stderr: "null" }).output();
+      await Promise.all(hogs);
+    }
+    await pollAlertOnce(() => Promise.resolve("sent"), at);
+    assertEquals(await runs(hookAlert_id), 3, "the next tick runs it");
 
     // A cycle past its budget stops, so whichever sheet has been due longest goes first: in the table's order, slow
     // sheets at the front shut out the ones behind them. Every other sheet is due after t0.

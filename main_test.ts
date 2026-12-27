@@ -176,6 +176,13 @@ Deno.test({
       const docs = { "table:t": [...rows, { x: 1, pad: "x".repeat(10_000_000) }] };
       return { ...ask(sql), docs };
     };
+    // The endless query's time is up when the small one is done, however slow this machine is.
+    const realTimeout = globalThis.setTimeout;
+    let timeUp = () => {};
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+      if (ms !== 2000) return realTimeout(fn, ms);
+      timeUp = fn;
+    }) as never;
     await Promise.all([
       assertRejects(
         () => evaluate("a", undefined, large(`select count(*) as n ${all} where a.x + b.x + c.x < 0`), 2000),
@@ -184,8 +191,8 @@ Deno.test({
       ).then(() => done.push("endless")),
       ...Array.from({ length: 5 }, () => run("a")),
       evaluate("b", undefined, large(`select count(*) as n from ${sheet}`)).then(() => done.push("large")),
-      run("c"),
-    ]);
+      run("c").then(() => timeUp()),
+    ]).finally(() => globalThis.setTimeout = realTimeout);
     clearInterval(clock);
     assertEquals(done[0], "c");
     assertEquals(done.length, 8);

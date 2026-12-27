@@ -37,7 +37,8 @@ that their own account caused.
 The base is `https://sheets-api.scrap.land`. `:id` is a sheet id, such as `table:abc`. A request carries your login, or
 `scrapsheets-key` for one sheet. A refusal names the count and the limit. Past a rate limit the answer is a 429.
 
-- `GET /status`: the grades as JSON. It answers 503 when a condition is below 1.0, and it needs no login.
+- `GET /status`: the grades as JSON, from the last minute. It answers 503 when a condition is below 1.0, and it needs no
+  login.
 - `GET /sheet/:id`, `POST /sheet/:id`: read rows, or append `{"rows":[{"city":"Oslo"}]}`, keyed by column name. An
   append checks the column types first, and a batch is all or nothing. A sheet with two columns of one name is refused
   until you rename one.

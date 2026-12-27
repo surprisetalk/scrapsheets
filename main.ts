@@ -2903,8 +2903,14 @@ export const status = async (): Promise<Record<string, Record<string, number>>> 
 // came from. 503 rather than 200 when any condition is below 1.0 now, so a
 // checker that reads only the status line still learns the answer, and
 // `deno task status` reads exactly that rather than deciding again.
+// NOTE: The answer is the grades of the last minute. Alternative: grade each request. After a quiet hour Postgres reads
+// what status() asks for from a busy disk, which took 2 s. The check gives 0.8 s, so it was red with nothing broken.
+// Grades that three ticks in a row did not renew are dropped, and the request grades for itself.
+const GRADE_MS = 60_000;
+let graded: { grades: Awaited<ReturnType<typeof status>>; at: number } | undefined;
+export const keepGrades = (grades: Awaited<ReturnType<typeof status>>, at: number) => graded = { grades, at };
 app.get("/status", async (c) => {
-  const grades = await status();
+  const grades = graded && Date.now() - graded.at < 3 * GRADE_MS ? graded.grades : await status();
   const failing = Object.values(grades).filter((series) => !(series["0"] >= 1));
   return c.json(grades, failing.length ? 503 : 200);
 });
@@ -6699,6 +6705,7 @@ export const pollAlertSheet = async (
         body: JSON.stringify({ lang: "sql", code: sqlCode, args: [] }),
       });
       const text = await res.text();
+      if (res.status === 503) throw new HTTPException(503, { message: text });
       if (!res.ok) throw new Error(`the query failed with ${res.status}: ${text.slice(0, 400)}`);
       return (JSON.parse(text) as { data: Row[] }).data;
     };
@@ -6880,6 +6887,12 @@ export const pollAlertSheet = async (
         : await sendWithinQuota(created_by, deliver),
     };
   } catch (err) {
+    // The server was too busy for the query, which says nothing about the alert: a row would be the run that the next
+    // one compares itself with. The next tick takes it.
+    if (err instanceof HTTPException && err.status === 503) {
+      alertDue.set(sheet_id, now);
+      throw err;
+    }
     // A failing alert waits for its own schedule, however often its feeds change.
     alertReads.delete(sheet_id);
     const message = reason(err);
@@ -6919,7 +6932,10 @@ export const pollAlertOnce = async (
     // Spent the way the feed half spends its own: nothing here has moved this
     // alert's due time yet, so the next tick takes it.
     if (Date.now() - cycleStart > ALERT_CYCLE_MS) break;
-    await pollAlertSheet(alert, send, now, fetcher);
+    await pollAlertSheet(alert, send, now, fetcher).catch((err) => {
+      if (!(err instanceof HTTPException && err.status === 503)) throw err;
+      console.error(`alert ${alert.sheet_id} waits for the next tick:`, reason(err));
+    });
   }
 };
 
@@ -11398,6 +11414,20 @@ app.post("/mcp/:id", async (c) => {
   }
 });
 app.all("/mcp/:id", (c) => c.body(null, 405, { Allow: "POST" }));
+
+if (import.meta.main) {
+  let grading = false;
+  const regrade = () => {
+    if (grading) return;
+    grading = true;
+    const at = Date.now();
+    status().then((grades) => keepGrades(grades, at), (err) => console.error("status:", err)).finally(() =>
+      grading = false
+    );
+  };
+  regrade();
+  setInterval(regrade, GRADE_MS);
+}
 
 // On SIGTERM deno serve stops listening and then waits for the event loop, which the timers here never let empty, so
 // systemd killed it 90 s later. Every loaded document is saved first: a change reaches storage up to 100 ms late.
