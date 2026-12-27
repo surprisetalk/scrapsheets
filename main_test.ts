@@ -151,7 +151,6 @@ Deno.test({
     });
     const quick = () => ask(`select max(x) as m from ${sheet}`);
     const all = `from ${sheet} a, ${sheet} b, ${sheet} c`;
-    const endless = () => ask(`select count(*) as n ${all} where a.x + b.x + c.x < 0`);
     // A stopped engine takes a moment to go, so this waits until `count` are left.
     const engines = async (count: number) => {
       let got: string[] = [];
@@ -171,20 +170,36 @@ Deno.test({
     };
     let ticks = 0;
     const clock = setInterval(() => ticks++, 10);
-    // They hold every engine this account may have. The other account's query is not behind them.
-    const ended = Array.from(
-      { length: 1 },
-      () => assertRejects(() => evaluate("a", undefined, endless(), 600), Error, "still running after 0.6s"),
-    );
-    const crowd = Array.from({ length: 5 }, () => run("a"));
-    await Promise.all([...ended, ...crowd, run("b")]);
+    // The endless query holds the one engine its account may have, and most of the bytes. Another account's large query
+    // waits for room, and a small one passes both.
+    const large = (sql: string) => {
+      const docs = { "table:t": [...rows, { x: 1, pad: "x".repeat(10_000_000) }] };
+      return { ...ask(sql), docs };
+    };
+    await Promise.all([
+      assertRejects(
+        () => evaluate("a", undefined, large(`select count(*) as n ${all} where a.x + b.x + c.x < 0`), 2000),
+        Error,
+        "still running after 2s",
+      ).then(() => done.push("endless")),
+      ...Array.from({ length: 5 }, () => run("a")),
+      evaluate("b", undefined, large(`select count(*) as n from ${sheet}`)).then(() => done.push("large")),
+      run("c"),
+    ]);
     clearInterval(clock);
-    assert(done.indexOf("b") < 3, `the other account came in place ${done.indexOf("b")} of ${done.length}`);
+    assertEquals(done[0], "c");
+    assertEquals(done.length, 8);
     assert(ticks > 3, "the server should answer other requests while a query runs");
 
     // A query that fills its memory ends its own engine, and so does a cell that cannot be sent.
     await assertRejects(
-      () => evaluate("a", undefined, ask(`select a.x, b.x as y, c.x as z ${all}`), 60_000),
+      () =>
+        evaluate(
+          "a",
+          undefined,
+          large(`select upper(b.pad) as v from ${sheet} a, ${sheet} b where b.pad > ''`),
+          60_000,
+        ),
       Error,
       "stopped the query engine",
     );
@@ -195,24 +210,6 @@ Deno.test({
         "could not be cloned",
       );
     }
-
-    // A small query passes a large one that waits for room.
-    const large = (sql: string) => {
-      const docs = { "table:t": [...rows, { x: 1, pad: "x".repeat(10_000_000) }] };
-      return { ...ask(sql), docs };
-    };
-    const order: string[] = [];
-    await Promise.all([
-      assertRejects(
-        () => evaluate("a", undefined, large(`select count(*) as n ${all} where a.x + b.x + c.x < 0`), 4000),
-        Error,
-        "4s",
-      )
-        .then(() => order.push("a")),
-      evaluate("b", undefined, large(`select count(*) as n from ${sheet}`)).then(() => order.push("b")),
-      run("c").then(() => order.push("c")),
-    ]);
-    assertEquals(order[0], "c");
 
     // An engine takes a second query only when the same account runs the same text. One more engine waits.
     await run("a", "query:x");

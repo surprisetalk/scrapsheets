@@ -156,6 +156,9 @@ issue here.
 that file. Keep the jsdom pairs even in boots: `grep -c "await boot(" page_test.ts library_test.ts`, and the same for
 `glue(` in `glue_test.ts sync_test.ts`.
 
+`--always-sparkplug` in the parallel run compiles each function once at its first call: the page files then use about a
+tenth less CPU.
+
 `NOTE:` The test task caps V8's heap in each file, because garbage was most of the memory that got a run killed on pc. A
 file that outgrows the cap dies with "heap out of memory": first cut what it loads. Alternative: `DENO_JOBS=4`. It saves
 more, and under load the suite came near the hook's time limit.
