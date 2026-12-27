@@ -20,7 +20,7 @@ is a shareable table, every sheet is an API.
 | Path               | What it is                                                                                  |
 | ------------------ | ------------------------------------------------------------------------------------------- |
 | `main.ts`          | The whole server: routes, sync, polling, alerts, status, MCP                                |
-| `engine.ts`        | The worker that runs one query, with no permission                                          |
+| `engine.ts`        | The process that runs queries, with no permission and no environment                        |
 | `main_harness.ts`  | The boot and helpers `main_test.ts` and `server_test.ts` share                              |
 | `src/Main.elm`     | The whole frontend: model, update, view                                                     |
 | `src/index.html`   | The glue Elm cannot do: ports, the automerge repo, sockets, `fetch`                         |
@@ -77,9 +77,10 @@ A change that breaks one of these is a bug even if the suite is green. The detai
   was.
 - **A query is a stranger's code.** AlaSQL compiles it to JavaScript, so every engine goes through `register()`, whose
   `confine()` passes one select or search of known parts. Never call `new Function` or a second `alasql` on a query's
-  text. On the server only `engine.ts` imports AlaSQL, and `evaluate()` gives each worker one query.
-- **One engine, two hosts.** `src/sql.mjs` runs on the server (`npm:alasql`) and in the page (`/alasql.mjs`), and a
-  query means the same in both.
+  text. On the server only `engine.ts` runs AlaSQL, and `evaluate()` gives an engine a second query only from one
+  account and one text.
+- **One engine, two hosts.** `src/sql.mjs` and `src/alasql.mjs` run on the server and in the page, and a query means the
+  same in both.
 - **Rows are keyed by column name at every boundary**: `GET`/`POST /sheet/:id`, every export, every MCP tool. `col.key`
   never leaves the document. Two columns of one name are refused.
 - **Every jsonb write goes through `sql.json(...)`**, never `JSON.stringify`. **Every cast out of jsonb is guarded

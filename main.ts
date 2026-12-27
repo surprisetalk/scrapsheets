@@ -29,9 +29,12 @@ import { XMLParser, XMLValidator } from "fast-xml-parser";
 // "never hand-roll anything that parses" is about.
 import { parseHTML } from "linkedom";
 import * as path from "@std/path";
-import type { Answer, Ask, Plan } from "./engine.ts";
+import { Buffer } from "node:buffer";
+import { deserialize, serialize } from "node:v8";
+import type { Answer, Ask, Libraries, Plan } from "./engine.ts";
 import engineSource from "./engine.ts" with { type: "text" };
 import examplesSql from "./examples.sql" with { type: "text" };
+import alasqlSource from "./src/alasql.mjs" with { type: "text" };
 import sqlSource from "./src/sql.mjs" with { type: "text" };
 import { DATASETS } from "./src/examples.mjs";
 import { PORTALS } from "./src/portals.mjs";
@@ -332,56 +335,47 @@ export const RATE_LIMIT_KEYS_MAX = 10_000;
 
 // --- the query engine
 //
-// A query is a stranger's code, and AlaSQL compiles it to JavaScript. It runs in a worker that may read no variable, file
-// or address, and that has never seen another query's rows.
-// NOTE: A worker per query. Alternative: one worker for all. It saves the start, about 0.1 s of CPU, but a query that
-// breaks out of the engine could then read and change the answers of every later one.
-// TODO: A query past its time is stopped, and one that runs out of memory ends alone.
-// 1. terminate() does not interrupt a worker that computes (Deno 2.9): it runs on until its query is done.
-// 2. Only a subprocess ends by a signal. The server then needs `--allow-run` for the deno program.
-// NOTE: A Web Worker. Alternative: a subprocess, as above. It costs the server the right to run programs. A worker of node:worker_threads ignores `permissions` and reads everything.
-export const isolated = (url: string) => new Worker(url, { type: "module", deno: { permissions: "none" } });
-const script = (text: string, type: string) => URL.createObjectURL(new Blob([text], { type }));
-// NOTE: The worker runs the source that this process read when it started. Alternative: the file's own URL. The server
-// runs from the clone, so each save of a file would then reach the running server, and a broken one would stop it.
-const ENGINE = script(
-  engineSource.replace('"./src/sql.mjs"', JSON.stringify(script(sqlSource, "text/javascript"))),
-  "application/typescript",
-);
-const start = () => {
-  const worker = isolated(ENGINE);
-  const broken = new Promise<never>((_, reject) => {
-    // An error with no listener ends the server.
-    worker.onerror = (e) => {
-      e.preventDefault();
-      reject(new Error(`The query engine stopped: ${e.message}`));
-    };
+// A query is a stranger's code, and AlaSQL compiles it to JavaScript. It runs in a process of its own that has no
+// permission and no environment, and that ends by a signal when its time is up or its memory is full.
+// NOTE: A process. Alternative: a Web Worker. The server would not need `--allow-run=deno`, but terminate() does not
+// interrupt a worker that computes (Deno 2.9), and one that runs out of memory ends the server.
+// NOTE: The process gets the source that this one read at its start. Alternative: the files. The server runs from the
+// clone, so each save of a file would then reach the running server.
+// The vendored bundle is a module with one export. As a script it is a function call that returns it.
+const [, bundle, exported] = alasqlSource.match(/^([\s\S]*)export\s*\{\s*([\w$]+) as default\s*\};?/) ??
+  bad(500, "The AlaSQL bundle has no default export.", {
+    Expected: "src/alasql.mjs to end with `export { name as default }`",
+    Source: "src/alasql.mjs",
+    Fix: "read what `deno task vendor` wrote",
   });
-  broken.catch(() => {});
-  return { worker, broken };
-};
-// One waits started, so a query that comes alone does not wait for the engine to load.
-let spare = start();
-
-// Each running query holds a second copy of its rows and the unit has 1 GB, so together they load no more than one query
-// may. Of those that wait, the account with the fewest running goes first, and then the oldest. One engine is always left
-// to the other accounts.
-const ENGINES_MAX = 4;
-const WAITING_MAX = 100;
-type Turn = { who: string; loaded: number };
-const running = new Set<Turn>();
-const waiting = new Map<Turn, () => void>();
-const admit = () => {
-  const busy = (who: string) => [...running].filter((turn) => turn.who === who).length;
-  while (waiting.size && running.size < ENGINES_MAX) {
-    const [turn, enter] = [...waiting].reduce((a, b) => busy(b[0].who) < busy(a[0].who) ? b : a);
-    if (busy(turn.who) >= ENGINES_MAX - 1) return;
-    const loaded = [...running].reduce((n, one) => n + one.loaded, turn.loaded);
-    if (running.size && loaded > MAX_QUERY_ROWS) return;
-    waiting.delete(turn);
-    running.add(turn);
-    enter();
-  }
+const libraries: Libraries = { alasql: `(() => {"use strict";${bundle}\nreturn ${exported};})()`, sql: sqlSource };
+let packed = serialize(libraries);
+// The unit has 1 GB. A query takes about 36 times the bytes of its rows, in this process and its engine together, so 16 MB
+// of rows fit beside the server, and so do two engines that fill their memory.
+const ENGINES_MAX = 2;
+const ENGINE_MB = 256;
+const QUERY_BYTES_MAX = 16 * 1024 * 1024;
+export const engineArgs = (program: string) => [
+  "run",
+  "--no-prompt",
+  "--no-config",
+  "--no-lock",
+  "--no-remote",
+  "--no-npm",
+  `--v8-flags=--max-old-space-size=${ENGINE_MB}`,
+  `data:application/typescript,${encodeURIComponent(program)}`,
+];
+export const spawnEngine = (program: string, stderr: "null" | "inherit" = "null") => {
+  const child = new Deno.Command("deno", {
+    args: engineArgs(program),
+    clearEnv: true,
+    env: { DENO_NO_UPDATE_CHECK: "1" },
+    stdin: "piped",
+    stdout: "piped",
+    stderr,
+  }).spawn();
+  child.unref();
+  return child;
 };
 const within = async <T>(ms: number, work: Promise<T>, status: Status, headline: string, fields: () => Fields) => {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -389,8 +383,130 @@ const within = async <T>(ms: number, work: Promise<T>, status: Status, headline:
   const first = await Promise.race([work, late]).finally(() => clearTimeout(timer));
   return first === "late" ? bad(status, headline, fields()) : first as T;
 };
+const live = new Set<{ end: () => void }>();
+// A computing engine does not notice that the server is gone.
+addEventListener("unload", () => live.forEach((engine) => engine.end()));
+const startEngine = (stderr?: "inherit") => {
+  const child = spawnEngine(engineSource, stderr);
+  const writer = child.stdin.getWriter(), reader = child.stdout.getReader();
+  const send = async (body: Uint8Array) => {
+    const head = new Uint8Array(4);
+    new DataView(head.buffer).setUint32(0, body.length);
+    // Queued at once, so that two frames never mix.
+    await Promise.all([writer.write(head), writer.write(body)]);
+  };
+  const stopped = async (): Promise<never> => {
+    const { code, signal } = await child.status;
+    return bad(400, "This query stopped the query engine.", {
+      Received: `the engine ended with ${signal ?? `exit code ${code}`} and no answer`,
+      Limit: `${ENGINE_MB} MB of memory per query`,
+      Source: "the SQL in this query sheet",
+      Fix: "select fewer columns or rows, or filter each @sheet in its own query sheet first",
+    });
+  };
+  // A process that ended refuses its input. ask() says why.
+  send(packed).catch(() => {});
+  const ask = async <T = Answer>(body?: Uint8Array): Promise<T> => {
+    if (body) send(body).catch(() => {});
+    const chunks: Uint8Array[] = [];
+    let have = 0, size = 4;
+    for (let headed = false; have < size || !headed;) {
+      const { value, done } = await reader.read();
+      if (done) return await stopped();
+      chunks.push(value);
+      have += value.length;
+      if (headed || have < 4) continue;
+      headed = true;
+      size += Buffer.concat(chunks).readUInt32BE(0);
+      if (size > QUERY_BYTES_MAX) {
+        bad(400, "This query answers too much.", {
+          Received: `an answer of ${size} bytes`,
+          Limit: `${QUERY_BYTES_MAX} bytes`,
+          Source: "the SQL in this query sheet",
+          Fix: "select fewer columns, or add a limit",
+        });
+      }
+    }
+    return deserialize(Buffer.concat(chunks).subarray(4, size));
+  };
+  const end = () => {
+    try {
+      child.kill("SIGKILL");
+    } catch (err) {
+      // It ended by itself.
+      if (!(err instanceof TypeError) && !(err instanceof Deno.errors.NotFound)) throw err;
+    }
+    // Without these the two pipes stay open until the garbage collector runs.
+    reader.cancel().catch(() => {});
+    writer.abort().catch(() => {});
+  };
+  const engine = { ask, end, gone: false };
+  live.add(engine);
+  child.status.then(() => {
+    engine.gone = true;
+    live.delete(engine);
+  });
+  return engine;
+};
+type Engine = ReturnType<typeof startEngine>;
+// One waits started, so a query that comes alone does not wait for the engine to load.
+const cache = await within(
+  MAX_QUERY_MS,
+  startEngine("inherit").ask<Uint8Array>().catch((err) => {
+    throw new Error("The query engine did not start. Source: engine.ts, whose own error is above.", { cause: err });
+  }),
+  500,
+  "The query engine did not start.",
+  () => ({
+    Received: `no compile cache in ${MAX_QUERY_MS / 1000}s`,
+    Source: "engine.ts, started by main.ts",
+    Fix: "check the load of this machine, then run engine.ts by hand",
+  }),
+);
+packed = serialize({ ...libraries, cache });
+let spare = startEngine();
+// NOTE: An engine that ran one text for an account may run it again for that account, and what the account typed is one
+// text. Whoever wrote it can only touch the answers to it. Alternative: a new engine for every query, at 0.1 s of CPU.
+const kept = new Map<string, { engine: Engine; idle: ReturnType<typeof setTimeout> }>();
+const KEPT_MS = 60_000;
+const drop = (key: string) => {
+  const one = kept.get(key);
+  if (!one) return;
+  clearTimeout(one.idle);
+  one.engine.end();
+  kept.delete(key);
+};
+const keep = (key: string, engine: Engine) => {
+  drop(key);
+  const idle = setTimeout(() => drop(key), KEPT_MS);
+  Deno.unrefTimer(idle as unknown as number);
+  kept.set(key, { engine, idle });
+  if (kept.size > ENGINES_MAX) drop(kept.keys().next().value!);
+};
 
-export const evaluate = async (who: string, ask: Ask, ms = MAX_QUERY_MS): Promise<Answer> => {
+// Of the queries that wait, the account with the fewest running goes first, and then the oldest. One engine is always left
+// to the other accounts.
+const WAITING_MAX = 100;
+type Turn = { who: string; bytes: number };
+const running = new Set<Turn>();
+const waiting = new Map<Turn, () => void>();
+const admit = () => {
+  const busy = (who: string) => [...running].filter((turn) => turn.who === who).length;
+  while (running.size < ENGINES_MAX) {
+    const free = [...running].reduce((n, one) => n - one.bytes, QUERY_BYTES_MAX);
+    // NOTE: A small query passes a large one that does not fit yet. Alternative: strict order. One large query would then
+    // hold up every account while an engine is free.
+    const fit = [...waiting].filter(([{ who, bytes }]) => bytes <= free && busy(who) < ENGINES_MAX - 1);
+    if (!fit.length) return;
+    const [turn, enter] = fit.reduce((a, b) => busy(b[0].who) < busy(a[0].who) ? b : a);
+    waiting.delete(turn);
+    running.add(turn);
+    enter();
+  }
+};
+
+// `text` names who can write the query: TYPED, or the sheet that holds it. Without one its engine takes no other query.
+export const evaluate = async (who: string, text: string | undefined, ask: Ask, ms = MAX_QUERY_MS): Promise<Answer> => {
   const mine = [...waiting.keys()].filter((turn) => turn.who === who).length;
   if (mine >= WAITING_MAX) {
     bad(429, "This account has too many queries waiting.", {
@@ -400,37 +516,45 @@ export const evaluate = async (who: string, ask: Ask, ms = MAX_QUERY_MS): Promis
       Fix: "wait for an answer before you send the next query",
     });
   }
-  const turn = { who, loaded: ask.loaded };
-  const leave = () => {
-    waiting.delete(turn);
-    running.delete(turn);
-    admit();
-  };
-  let work: Promise<unknown> = Promise.resolve();
+  const body = serialize(ask);
+  // The engine gets this copy, so a large sheet is not held twice. A profile still counts its rows.
+  if (!ask.profiled) { for (const id in ask.docs) delete ask.docs[id]; }
+  if (body.length > QUERY_BYTES_MAX) {
+    bad(400, "This query loads too much data.", {
+      Received: `${body.length} bytes in ${ask.loaded} rows`,
+      Limit: `${QUERY_BYTES_MAX} bytes per query`,
+      Source: "the @sheet refs in this query",
+      Fix: "split the sheet, or move its unused columns to another sheet",
+    });
+  }
+  const turn = { who, bytes: body.length };
   try {
     const entered = new Promise<void>((enter) => waiting.set(turn, enter));
     admit();
     await within(ms, entered, 503, "The server is busy with other queries.", () => ({
       Received: `no free engine in ${ms / 1000}s, with ${running.size} queries running`,
-      Limit: `${ENGINES_MAX} queries at once, over ${MAX_QUERY_ROWS} loaded rows together`,
+      Limit: `${ENGINES_MAX} queries at once, over ${QUERY_BYTES_MAX} bytes of rows together`,
       Source: "the query engine",
       Fix: "run the query again in a minute",
     }));
-    const { worker, broken } = spare;
+    const key = text && `${who} ${text}`;
+    const again = key && kept.get(key);
+    let engine = spare;
+    if (again && !again.engine.gone) {
+      clearTimeout(again.idle);
+      kept.delete(key);
+      engine = again.engine;
+    } else {
+      if (spare.gone) engine = startEngine();
+      spare = startEngine();
+    }
+    // An idle engine holds memory too.
+    while (kept.size && running.size + kept.size > ENGINES_MAX) drop(kept.keys().next().value!);
+    let done = false;
     try {
-      spare = start();
-      const answer = new Promise<Answer>((resolve, reject) => {
-        worker.onmessage = ({ data }) => resolve(data);
-        worker.onmessageerror = () => reject(new Error("The query engine sent an answer that cannot be read."));
-      });
-      worker.postMessage(ask);
-      // The worker has its copy, and a large sheet is not held twice. A profile still counts its rows.
-      if (!ask.profiled) { for (const id in ask.docs) delete ask.docs[id]; }
-      const done = Promise.race([answer, broken]);
-      work = done.catch(() => {}).finally(() => worker.terminate());
-      return await within(
+      const answer = await within(
         ms,
-        done,
+        engine.ask(body),
         504,
         "This query ran longer than one request is allowed.",
         () => ({
@@ -440,15 +564,22 @@ export const evaluate = async (who: string, ask: Ask, ms = MAX_QUERY_MS): Promis
           Fix: "narrow the joins, or filter each @sheet in its own query sheet first",
         }),
       );
-    } catch (err) {
-      if (!(err instanceof HTTPException)) worker.terminate();
-      throw err;
+      done = true;
+      return answer;
+    } finally {
+      if (done && key) keep(key, engine);
+      else engine.end();
     }
   } finally {
-    // Past its time a query still computes, so it keeps its place until it is done.
-    work.then(leave);
+    waiting.delete(turn);
+    running.delete(turn);
+    admit();
   }
 };
+
+// Names the sheet that a query's text was read from.
+const SHEET_TEXT = "x-sheet-text";
+const TYPED = "typed";
 
 type Tag<T extends string, X extends Row[]> = {
   type: T;
@@ -933,10 +1064,10 @@ const sheet = async (
       } catch (err) {
         throw new HTTPException(400, { message: reason(err) });
       }
-      return await executeSql(c, code, path_, logs);
+      return await executeSql(c, code, path_, logs, sheet_id);
     }
     case "query":
-      return await querify(c, (docData(hand, sheet_id)[0] ?? {}) as Query, path_, logs);
+      return await querify(c, (docData(hand, sheet_id)[0] ?? {}) as Query, path_, logs, sheet_id);
     case "template":
       return bad(400, `A template is a listing, not a sheet with rows.`, {
         Expected: "a readable sheet",
@@ -981,6 +1112,7 @@ const executeSql = async (
   sqlCode: string,
   path_: string[] = [],
   logs = { bytes: 0 },
+  text?: string,
 ): Promise<Page> => {
   // A check that fires on the query itself is the author's problem: 400. One
   // that came out of loading a sheet already carries its own status -- 403 for a
@@ -1053,10 +1185,12 @@ const executeSql = async (
   // audited like one the author wrote. The snippet table loads through the same
   // door as any ref.
   let query = profiled ?? sqlCode;
+  let snippets = false;
   if (!described) {
     try {
       const expanded = await expandSnippets(query, (id: string) => loadRefs([id], opts) as Promise<Loaded>);
       query = expanded.code;
+      snippets = expanded.used.length > 0;
       if (c.get("key_sheet") && path_.length === 0) assertKeyRefs(c, [...expanded.used, ...scanRefs(query).ids]);
     } catch (err) {
       asBadRequest(err);
@@ -1124,7 +1258,12 @@ const executeSql = async (
     nameToType[w.alias] = declared ?? (fractional && followed === "int" ? "num" : followed);
   }
 
-  const answer = await evaluate(c.get("usr_id"), { plan, docs, loaded, profiled: !!stages });
+  const answer = await evaluate(c.get("usr_id"), snippets ? undefined : text, {
+    plan,
+    docs,
+    loaded,
+    profiled: !!stages,
+  });
   if ("failed" in answer) {
     throw new HTTPException(400, {
       message: answer.failed === "engine" ? formatQueryError(new Error(answer.why), query) : answer.why,
@@ -1175,6 +1314,7 @@ const querify = async (
   { lang, code }: Query,
   path_: string[] = [],
   logs = { bytes: 0 },
+  text?: string,
 ): Promise<Page> => {
   if (lang !== "sql") {
     bad(400, `A query sheet is SQL.`, {
@@ -1192,7 +1332,7 @@ const querify = async (
       Fix: `set code to a statement, such as select * from @table:countries`,
     });
   }
-  return await executeSql(c, code, path_, logs);
+  return await executeSql(c, code, path_, logs, text);
 };
 
 export const createJwt = async (usr_id: string) =>
@@ -3374,7 +3514,7 @@ const assertRoom = (sheet_id: string, have: number, adding: number): void => {
   if (have + adding > MAX_QUERY_ROWS) {
     bad(413, `That would push ${sheet_id} past its quota of rows.`, {
       Received: `${have} rows held plus ${adding} arriving`,
-      Limit: `${MAX_QUERY_ROWS} rows per sheet, which is also the most a query reads`,
+      Limit: `${MAX_QUERY_ROWS} rows per sheet, which is also the most rows a query reads`,
       Source: "MAX_QUERY_ROWS in src/sql.mjs",
       Fix: "start a new sheet for the rows that follow, and select from both",
     });
@@ -6544,6 +6684,7 @@ export const pollAlertSheet = async (
         headers: new Headers({
           Authorization: `Bearer ${await createJwt(created_by)}`,
           "Content-Type": "application/json",
+          [SHEET_TEXT]: sheet_id,
         }),
         body: JSON.stringify({ lang: "sql", code: sqlCode, args: [] }),
       });
@@ -7932,7 +8073,7 @@ const lineage = async (c: Context): Promise<Page> => {
     if (rows.length > MAX_QUERY_ROWS) {
       bad(413, `Your sheets name more refs than one sheet can hold.`, {
         Received: `${rows.length} refs, counted through ${s.sheet_id}`,
-        Limit: `${MAX_QUERY_ROWS} rows per sheet, which is also the most a query reads`,
+        Limit: `${MAX_QUERY_ROWS} rows per sheet, which is also the most rows a query reads`,
         Source: "the @refs in the code of every query, alert and chart you hold a role on",
         Fix: "split the sheet whose code names the most refs, or read one sheet's refs with `describe @<sheet id>`",
       });
@@ -10152,7 +10293,9 @@ app.get("/net/:id", async (c) => {
 });
 
 app.post("/query", async (c) => {
-  return page(c)(await querify(c, await jsonBody(c) as unknown as Query));
+  // A session sends what its account typed, or what pollAlertOnce read in an alert. An API key can be in other hands.
+  const text = c.get("via") || c.get("key_sheet") ? undefined : c.req.header(SHEET_TEXT) ?? TYPED;
+  return page(c)(await querify(c, await jsonBody(c) as unknown as Query, [], undefined, text));
 });
 
 // --- codex (external databases)

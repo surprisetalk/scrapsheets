@@ -1,7 +1,7 @@
 // Every bundled example, run through both engines.
 //
-// The server imports `npm:alasql` and the page imports the vendored
-// `src/alasql.mjs` that `deno task vendor` builds. They are two separate engine
+// The server and the page both run `src/alasql.mjs`, which `deno task vendor`
+// builds from `npm:alasql`. The bundle must answer as the package does. They are two separate engine
 // instances, and `src/sql.mjs` is the one module that teaches both of them the
 // same UDFs and the same rewrite passes. The promise the project makes is that
 // a query means the same thing in either place, so this replays every bundled

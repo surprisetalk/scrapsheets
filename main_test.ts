@@ -20,7 +20,6 @@ import {
   hookSign,
   HOST_GAP_MS,
   hostDue,
-  isolated,
   type Method,
   NET_KEEP,
   netDue,
@@ -33,6 +32,7 @@ import {
   requireSecret,
   seed,
   sendDigestOnce,
+  spawnEngine,
   sql,
   syncAccessCache,
   trimNet,
@@ -114,34 +114,35 @@ const newest = async (id: string) => (await runsOf(id))[0];
 register(ala);
 
 Deno.test({
-  name: "a query runs in a worker that reads no secret, and takes its turn",
-  // The server keeps one engine started.
+  name: "a query runs in a process that reads no secret, takes its turn, and is stopped",
+  // The server keeps an engine started.
   sanitizeResources: false,
   sanitizeOps: false,
   fn: async () => {
-    const probe = `
-      const tries = {
+    const probe = spawnEngine(`
+      const tries: Record<string, () => unknown> = {
         env: () => Deno.env.get("JWT_SECRET"),
         process: async () => (await import("node:process")).default.env.JWT_SECRET,
         read: () => Deno.readTextFileSync("main.ts"),
+        proc: () => Deno.readTextFileSync("/proc/self/environ"),
         write: () => Deno.writeTextFileSync("probe", ""),
         net: () => fetch("http://127.0.0.1:5999"),
-        run: () => new Deno.Command("true").outputSync(),
-        worker: () => new Worker("data:text/javascript,", { type: "module", deno: { permissions: "inherit" } }) && Deno.env.get("JWT_SECRET"),
+        run: () => new Deno.Command("/bin/sh").outputSync(),
         ask: () => { if (Deno.permissions.requestSync({ name: "env" }).state !== "granted") throw new Deno.errors.NotCapable(); },
       };
-      const got = {};
+      const got: Record<string, string> = {};
       for (const [name, attempt] of Object.entries(tries))
-        try { await attempt(); got[name] = "allowed"; } catch (err) { got[name] = err.name; }
-      postMessage(got);`;
-    const worker = isolated(`data:text/javascript,${encodeURIComponent(probe)}`);
-    const got = await new Promise((resolve) => worker.onmessage = (e) => resolve(e.data));
-    worker.terminate();
+        try { await attempt(); got[name] = "allowed"; } catch (err) { got[name] = (err as Error).name; }
+      console.log(JSON.stringify(got));`);
     const no = "NotCapable";
-    assertEquals(got, { env: no, process: no, read: no, write: no, net: no, run: no, worker: no, ask: no });
+    assertEquals(
+      JSON.parse(await new Response(probe.stdout).text()),
+      { env: no, process: no, read: no, proc: no, write: no, net: no, run: no, ask: no },
+    );
 
     const rows = Array.from({ length: 3000 }, (_, x) => ({ x }));
     const sheet = "SHEET('table:t')";
+    // The plans are written by hand, because planQuery() refuses the endless one.
     const ask = (sql: string) => ({
       plan: { sql, windows: [], qualify: null, limit: null, offset: 0 },
       docs: { "table:t": rows },
@@ -149,40 +150,90 @@ Deno.test({
       profiled: false,
     });
     const quick = () => ask(`select max(x) as m from ${sheet}`);
-    // 36 million pairs take longer than 0.3 s, and end by themselves: a stopped worker still finishes its query.
-    const slow = () => {
-      const { docs, ...rest } = ask(
-        `select count(*) as n from ${sheet} a, ${sheet} b, SHEET('table:s') c where a.x + b.x + c.x < 0`,
-      );
-      return { ...rest, docs: { ...docs, "table:s": rows.slice(0, 4) } };
+    const all = `from ${sheet} a, ${sheet} b, ${sheet} c`;
+    const endless = () => ask(`select count(*) as n ${all} where a.x + b.x + c.x < 0`);
+    // A stopped engine takes a moment to go, so this waits until `count` are left.
+    const engines = async (count: number) => {
+      let got: string[] = [];
+      for (let tries = 0; tries < 500; tries++) {
+        const { stdout } = await new Deno.Command("pgrep", { args: ["-P", String(Deno.pid)] }).output();
+        const pids: string[] = got = new TextDecoder().decode(stdout).trim().split("\n").filter(Boolean).sort();
+        if (pids.length === count) return pids;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`expected ${count} engines after 500 looks, received ${got}`);
     };
-    let ticks = 0;
-    const clock = setInterval(() => ticks++, 10);
-    const ended = Array.from(
-      { length: 3 },
-      () => assertRejects(() => evaluate("a", slow(), 300), Error, "still running after 0.3s"),
-    );
-    // They hold every engine this account may have, past their time too. The other account's query is not behind them.
     const done: string[] = [];
-    const run = async (who: string) => {
-      const answer = await evaluate(who, quick());
+    const run = async (who: string, text?: string) => {
+      const answer = await evaluate(who, text, quick());
       assertEquals("result" in answer && answer.result.data, [{ m: 2999 }]);
       done.push(who);
     };
-    const crowd = Array.from({ length: 12 }, () => run("a"));
+    let ticks = 0;
+    const clock = setInterval(() => ticks++, 10);
+    // They hold every engine this account may have. The other account's query is not behind them.
+    const ended = Array.from(
+      { length: 1 },
+      () => assertRejects(() => evaluate("a", undefined, endless(), 600), Error, "still running after 0.6s"),
+    );
+    const crowd = Array.from({ length: 5 }, () => run("a"));
     await Promise.all([...ended, ...crowd, run("b")]);
     clearInterval(clock);
     assert(done.indexOf("b") < 3, `the other account came in place ${done.indexOf("b")} of ${done.length}`);
     assert(ticks > 3, "the server should answer other requests while a query runs");
-    // An engine that fails ends one query, not the server, and gives its place back.
+
+    // A query that fills its memory ends its own engine, and so does a cell that cannot be sent.
+    await assertRejects(
+      () => evaluate("a", undefined, ask(`select a.x, b.x as y, c.x as z ${all}`), 60_000),
+      Error,
+      "stopped the query engine",
+    );
     for (let i = 0; i < 5; i++) {
       await assertRejects(
-        () => evaluate("a", { ...quick(), docs: { "table:t": [{ x: () => 1 }] } }),
+        () => evaluate("a", undefined, { ...quick(), docs: { "table:t": [{ x: () => 1 }] } }),
         Error,
         "could not be cloned",
       );
     }
+
+    // A small query passes a large one that waits for room.
+    const large = (sql: string) => {
+      const docs = { "table:t": [...rows, { x: 1, pad: "x".repeat(10_000_000) }] };
+      return { ...ask(sql), docs };
+    };
+    const order: string[] = [];
+    await Promise.all([
+      assertRejects(
+        () => evaluate("a", undefined, large(`select count(*) as n ${all} where a.x + b.x + c.x < 0`), 4000),
+        Error,
+        "4s",
+      )
+        .then(() => order.push("a")),
+      evaluate("b", undefined, large(`select count(*) as n from ${sheet}`)).then(() => order.push("b")),
+      run("c").then(() => order.push("c")),
+    ]);
+    assertEquals(order[0], "c");
+
+    // An engine takes a second query only when the same account runs the same text. One more engine waits.
+    await run("a", "query:x");
+    const first = await engines(2);
+    await run("a", "query:x");
+    assertEquals(await engines(2), first);
+    await run("b", "query:x");
+    const second = await engines(3);
+    await run("a", "query:y");
+    const third = await engines(3);
+    assert(second.some((pid) => !third.includes(pid)), "at most two engines are kept");
+    // A text of no one sheet takes the engine that waits. A kept one goes, so that no more than two hold rows.
     await run("a");
+    assertEquals((await engines(2)).filter((pid) => third.includes(pid)).length, 1);
+    // Engines that die while they wait fail no query.
+    await run("a", "query:y");
+    for (const pid of await engines(2)) Deno.kill(Number(pid), "SIGKILL");
+    await engines(0);
+    // The system lets a process go just before the server hears of it.
+    await engines(0);
+    await run("a", "query:y");
   },
 });
 

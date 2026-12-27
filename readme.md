@@ -174,8 +174,8 @@ more, and under load the suite came near the hook's time limit.
   PGlite session to one connection at a time, until that connection's Terminate or a timeout. A DSN that must fail names
   a loopback port nobody listens on, never a hostname. `request()` clears `rateLimitBuckets`; the limiter steps call
   `app.request` directly.
-- `examples_test.ts` — every bundled sheet through both engines (`npm:alasql`, `src/alasql.mjs`), row for row. Refuses a
-  chart source with a repeated (series, x) pair.
+- `examples_test.ts` — every bundled sheet through the package (`npm:alasql`) and the bundle that runs
+  (`src/alasql.mjs`), row for row. Refuses a chart source with a repeated (series, x) pair.
 - `page_test.ts` — the table and the query sheet: render, sort, arrange, keyboard.
 - `library_test.ts` — the library, the sheets opened from it (feed, alert, chart, dashboard), the palette, the history
   modal, and the parts of `src/page.mjs` that need no page.
@@ -260,8 +260,8 @@ is `postgresql://postgres@127.0.0.1:5434/postgres`; tests need none. Deploy firs
   `bodyLimit` caps bodies at `BODY_CAP`, and `jsonBody()` reads every JSON body. `cselect()` refuses a bad `limit` or
   `offset`. A surviving `throw new HTTPException` only passes through an `explain()` block. Tests wait on
   `errorLogged()`, never on a sleep.
-- **One engine, two hosts.** `src/sql.mjs` runs on the server (`npm:alasql`) and in the page (`/alasql.mjs`). Both call
-  `toRecords()`, `loadRefs()` and `planQuery()`; where a sheet comes from is an argument. A query means the same in
+- **One engine, two hosts.** `src/sql.mjs` and `src/alasql.mjs` run on the server (`engine.ts`) and in the page. Both
+  call `toRecords()`, `loadRefs()` and `planQuery()`; where a sheet comes from is an argument. A query means the same in
   both.
 - **Rows are keyed by column name at every boundary**: `GET`/`POST /sheet/:id`, every export, every MCP tool. `col.key`
   never leaves the document. Two columns of one name: refused on read, export and `write_cells`; the importer and
@@ -732,15 +732,18 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   a `using`, or of an `on` that is one equality, and there `2` pairs with `"2"`; anywhere else the two differ.
   `checkParts()` refuses a semi or an anti join, and a right or an outer join after another join: AlaSQL answers them
   with wrong rows. `datediff()` counts whole months, quarters and years by the calendar, as `dateadd()` adds them.
-- On the server a query runs in `engine.ts`, a Web Worker with `permissions: "none"`, from the source that `main.ts`
-  read at its start. `evaluate()` in `main.ts` gives it the plan and the rows and takes one answer. At `MAX_QUERY_MS`
-  the caller gets a 504, but a busy worker runs on, and keeps its place, until its query is done: `terminate()` does not
-  interrupt it. One spare waits started. At most `ENGINES_MAX` run at once, over `MAX_QUERY_ROWS` rows together. Of the
-  waiting queries, the account with the fewest running goes first, and one account never holds the last engine; one that
-  waits `MAX_QUERY_MS` gets a 503, and one past `WAITING_MAX` of its account a 429. A query that runs out of memory
-  still ends the server: a worker shares its process, so the row and join caps are the guard, and one query over
-  `MAX_QUERY_ROWS` wide rows comes near the unit's 1 GB. `main.ts` never runs AlaSQL. The page runs a query on its own
-  thread, where `confine()` is the only guard.
+- On the server a query runs in `engine.ts`, a deno process with no permission and no environment, from the source that
+  `main.ts` read at its start. `main.ts` never runs AlaSQL. `evaluate()` sends the plan and the rows and takes one
+  answer, both as `node:v8` structured clone. A query past `MAX_QUERY_MS` is killed (504), and one that needs more than
+  `ENGINE_MB` ends only its own engine (400). One spare engine waits started. The first engine sees no query: it sends
+  V8's compile cache of AlaSQL, which every later one loads.
+- An engine is reused for `KEPT_MS`, only when the same account runs the same text: what a session typed counts as one
+  text, a query sheet, chart or alert as its own. A text with a snippet and a query through an API key take a new
+  engine.
+- `ENGINES_MAX`, `ENGINE_MB` and `QUERY_BYTES_MAX` fit the unit's `MemoryMax`; change them together. A query takes about
+  36 times the bytes of its rows. Of the waiting queries, the account with the fewest running goes first, and one
+  account never holds the last engine. A query that waits `MAX_QUERY_MS` gets a 503, one past `WAITING_MAX` of its
+  account a 429. The page runs a query on its own thread, where `confine()` is the only guard.
 - Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; the
   arms of the statement's own `union all` add, and any other set operator multiplies; `range()` is refused; a `series()`
   counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its synonyms, one
