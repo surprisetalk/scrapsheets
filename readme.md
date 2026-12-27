@@ -716,10 +716,11 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   AlaSQL's scalars and casts answer a blank for a blank, where its own answered 0. One of our functions refuses a blank
   by name, but inside an aggregate that row is skipped. Undefined is no blank to them: it is a misspelt column, a left
   join with no match or a missing `->` field, and stays refused. `toRecords()` gives null for an absent cell of a column
-  the sheet has. A blank key joins nothing, though two empty texts are equal, and `2` is `"2"` but not `"2.0"`:
-  `keyed()` in `confine()` spells each key of a join. `checkParts()` refuses a semi or an anti join, and a right or an
-  outer join after another join: AlaSQL answers them with wrong rows. `datediff()` counts whole months, quarters and
-  years by the calendar, as `dateadd()` adds them.
+  the sheet has. A blank key joins nothing, though two empty texts are equal. `keyed()` in `confine()` spells the key of
+  a `using`, or of an `on` that is one equality, and there `2` pairs with `"2"`; anywhere else the two differ. Two dates
+  are equal when they are one instant. `checkParts()` refuses a semi or an anti join, and a right or an outer join after
+  another join: AlaSQL answers them with wrong rows. `datediff()` counts whole months, quarters and years by the
+  calendar, as `dateadd()` adds them.
 - Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; the
   arms of the statement's own `union all` add, and any other set operator multiplies; `range()` is refused; a `series()`
   counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its synonyms, one

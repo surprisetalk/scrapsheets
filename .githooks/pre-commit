@@ -25,8 +25,9 @@ deno task --node-modules-dir=manual review
 # The schema round-trips: what psql creates from schema/db.sql is what pg-schema-diff would generate, so its plan is one blank line.
 # NOTE: A throwaway cluster in a temp folder, on a unix socket there and no TCP port, so it can never be pc's live cluster. Alternative: a loopback port. It can collide with the live cluster or the test gateways.
 (
-  initdb -A trust -U postgres -D "$pg/data" >"$pg/initdb.log" 2>&1 || { cat "$pg/initdb.log" >&2; exit 1; }
-  pg_ctl -D "$pg/data" -o "-c listen_addresses= -k $pg" -l "$pg/server.log" -w start >/dev/null || { cat "$pg/server.log" >&2; exit 1; }
+  # The cluster is deleted within the minute, so it syncs nothing: on a busy disk a create database outlasted the timeout of pg-schema-diff.
+  initdb --no-sync -A trust -U postgres -D "$pg/data" >"$pg/initdb.log" 2>&1 || { cat "$pg/initdb.log" >&2; exit 1; }
+  pg_ctl -D "$pg/data" -o "-c listen_addresses= -c fsync=off -k $pg" -l "$pg/server.log" -w start >/dev/null || { cat "$pg/server.log" >&2; exit 1; }
   psql -q -v ON_ERROR_STOP=1 -h "$pg" -U postgres -d postgres -c 'create database target' -c 'create database scratch'
   psql -q -v ON_ERROR_STOP=1 -h "$pg" -U postgres -d target -f schema/db.sql >/dev/null
   pg-schema-diff plan --from-dsn "postgres://postgres@/target?host=$pg" --to-dir schema --temp-db-dsn "postgres://postgres@/scratch?host=$pg" >"$pg/plan.sql"

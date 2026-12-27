@@ -167,17 +167,24 @@ const unit = (fn, u) => {
   return l;
 };
 
+// Date.UTC alone reads the years 0 to 99 as 1900 to 1999.
+const utc = (y, m, day, ...time) => {
+  const d = new Date(Date.UTC(2000, 0, 1, ...time));
+  d.setUTCFullYear(y, m, day);
+  return d;
+};
+
 const truncate = (u, d) => {
   const [y, m, day] = [d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()];
-  if (u === "year") return new Date(Date.UTC(y, 0, 1));
-  if (u === "quarter") return new Date(Date.UTC(y, Math.floor(m / 3) * 3, 1));
-  if (u === "month") return new Date(Date.UTC(y, m, 1));
+  if (u === "year") return utc(y, 0, 1);
+  if (u === "quarter") return utc(y, Math.floor(m / 3) * 3, 1);
+  if (u === "month") return utc(y, m, 1);
   // ISO week: Monday starts the week, so Sunday (0) is 6 days in.
-  if (u === "week") return new Date(Date.UTC(y, m, day - ((d.getUTCDay() + 6) % 7)));
-  if (u === "day") return new Date(Date.UTC(y, m, day));
-  if (u === "hour") return new Date(Date.UTC(y, m, day, d.getUTCHours()));
-  if (u === "minute") return new Date(Date.UTC(y, m, day, d.getUTCHours(), d.getUTCMinutes()));
-  return new Date(Date.UTC(y, m, day, d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()));
+  if (u === "week") return utc(y, m, day - ((d.getUTCDay() + 6) % 7));
+  if (u === "day") return utc(y, m, day);
+  if (u === "hour") return utc(y, m, day, d.getUTCHours());
+  if (u === "minute") return utc(y, m, day, d.getUTCHours(), d.getUTCMinutes());
+  return utc(y, m, day, d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds());
 };
 
 const shift = (u, n, d) => {
@@ -186,9 +193,7 @@ const shift = (u, n, d) => {
   const months = { quarter: 3, month: 1 }[u] ?? 0;
   if (months || u === "year") {
     // The 31st clamps to the last day of a shorter month, as Postgres does.
-    // Date.UTC reads the years 0 to 99 as 1900 to 1999.
-    const to = new Date(Date.UTC(2000, 0, 1, ...rest));
-    to.setUTCFullYear(months ? y : y + n, m + n * months, 1);
+    const to = utc(months ? y : y + n, m + n * months, 1, ...rest);
     const last = new Date(to);
     last.setUTCMonth(to.getUTCMonth() + 1, 0);
     to.setUTCDate(Math.min(day, last.getUTCDate()));
@@ -3428,13 +3433,15 @@ const checkParts = (ast, kinds) => {
     for (const [i, { joinmode }] of (kind === "Select" ? node.joins ?? [] : []).entries()) {
       if (joinmode === "SEMI" || joinmode === "ANTI") {
         refuse(
-          `a ${joinmode.toLowerCase()} join`,
-          "write `where x in (select ...)`, or `not in` for the rows without a match",
+          `${joinmode === "ANTI" ? "an anti" : "a semi"} join`,
+          joinmode === "ANTI"
+            ? "write `a left join b on a.x = b.x where b.x is null`"
+            : "write `where x in (select ...)`",
         );
       }
       if ((joinmode === "RIGHT" || joinmode === "OUTER") && i + (node.from?.length ?? 0) > 1) {
         refuse(
-          `a ${joinmode.toLowerCase()} join after another join`,
+          `${joinmode === "OUTER" ? "an outer" : "a right"} join after another join`,
           "make it the first join, or put the joins before it in a from-clause subquery or their own query sheet",
         );
       }
@@ -3492,6 +3499,17 @@ const confine = (alasql) => {
     part instanceof yy.StringValue || part instanceof yy.NumValue || part instanceof yy.LogicValue ||
     part instanceof yy.NullValue ||
     (part instanceof yy.UniOp && part.op === "-" && part.right instanceof yy.NumValue);
+  // Two Dates are two objects, so an equality reads each as its ISO text, and an invalid one as NaN, which equals nothing.
+  const { getValueOf, flatArray } = alasql.utils;
+  alasql.utils.getValueOf = (v) => v instanceof Date ? v.toJSON() ?? NaN : getValueOf(v);
+  alasql.utils.flatArray = (rows) => flatArray(rows).map(alasql.utils.getValueOf);
+  const equalities = ["=", "<>", "!=", "IN", "NOT IN"];
+  const comparable = (part) =>
+    Array.isArray(part)
+      ? part.map(comparable)
+      : literal(part) || part instanceof yy.Select
+      ? part
+      : { toJS: (...at) => `alasql.utils.getValueOf(${part.toJS(...at)})` };
   alasql.utils.within = (value, set, want) =>
     value === null || value === undefined || Number.isNaN(value)
       ? undefined
@@ -3505,6 +3523,10 @@ const confine = (alasql) => {
       return `alasql.utils.within(${this.left.toJS(...at)},alasql.sets[${alasql.sets.push(set) - 1}],${
         this.op === "IN"
       })`;
+    }
+    if (equalities.includes(this.op)) {
+      const { left, right } = this;
+      return toJS.apply(new yy.Op({ ...this, left: comparable(left), right: comparable(right) }), at);
     }
     if (this.op !== "->") return toJS.apply(this, at);
     const js = (part) => typeof part === "object" ? part.toJS(...at) : JSON.stringify(part);
@@ -3521,29 +3543,33 @@ const confine = (alasql) => {
   // AlaSQL finds a joined row by its key's text in a plain object: a blank key would match a blank one, and the word
   // constructor would match a function. So a key starts with =, and a blank one is a word that the other side lacks.
   const none = (v) => v === null || v === undefined || Number.isNaN(v);
-  const text = (v) => v instanceof Date ? v.toJSON() : typeof v === "object" ? JSON.stringify(v) : v;
+  const text = (v) => typeof v === "object" ? JSON.stringify(v) : v;
   const keyed = (source, left, right) => {
     const key = (read, side) =>
       read && ((...at) => {
-        const v = read(...at);
+        const v = alasql.utils.getValueOf(read(...at));
         return none(v) ? side : `=${text(v)}`;
       });
     source.onleftfn = key(left, "left");
     source.onrightfn = key(right, "right");
   };
-  // To join `from a, b`, AlaSQL tests each equality of the where on one sheet before it reads the next. It finds a column
-  // only bare or under an operator, so one inside a call, brackets, a sign or a case would be read too early.
+  // To join `from a, b`, AlaSQL looks the rows of one sheet up by an equality of the where with another. It finds a column
+  // only bare or under an operator, so one inside a call, brackets, a sign or a case would be read too early. An equality
+  // that names one sheet is left to the where: AlaSQL's early test of it takes two Dates for two objects.
   const { compileWhereJoins } = yy.Select.prototype;
   const visible = (part) =>
     literal(part) || (part instanceof yy.Column && !!part.tableid) ||
     (part instanceof yy.Op && visible(part.left) && visible(part.right));
   yy.Select.prototype.compileWhereJoins = function (query) {
     const kept = [];
+    const columns = (part) =>
+      part instanceof yy.Column || (part instanceof yy.Op && (columns(part.left) || columns(part.right)));
     for (const left = [this.where?.expression]; left.length;) {
       const part = left.pop();
       if (!(part instanceof yy.Op)) continue;
       if (part.op === "AND") left.push(part.right, part.left);
-      else if (part.op === "=" && visible(part.left) && visible(part.right)) kept.push(part);
+      else if (part.op === "=" && [part.left, part.right].every((side) => visible(side) && columns(side)))
+        kept.push(part);
     }
     // A row that a left join did not match has no cells yet when this test runs.
     if (!kept.length || query.sources.some(({ joinmode }) => joinmode && joinmode !== "INNER")) return;
@@ -3556,13 +3582,33 @@ const confine = (alasql) => {
     const first = query.sources.length;
     compileJoins.call(this, query);
     for (const [i, { using }] of this.joins.entries()) {
-      const source = query.sources[first + i], before = query.sources[first + i - 1];
-      const cells = ({ alias, tableid }) => (p) => {
-        const parts = using.map(({ columnid }) => p[alias || tableid][columnid]);
-        return parts.some(none) ? null : JSON.stringify(parts.map((v) => String(text(v))));
-      };
-      if (using) keyed(source, cells(before), cells(source));
-      else if (source.optimization === "ix") keyed(source, source.onleftfn, source.onrightfn);
+      const at = first + i, source = query.sources[at];
+      if (["RIGHT", "OUTER"].includes(source.joinmode)) {
+        // AlaSQL marks a matched row with a cell of this name, which `select *` would list.
+        const { datafn } = source;
+        const hide = (row) =>
+          Object.defineProperty(row, "_rightjoin", { value: false, writable: true, configurable: true });
+        source.datafn = (query, params, cb, ...rest) =>
+          datafn(query, params, (rows, ...more) => cb(rows.map(hide), ...more), ...rest);
+      }
+      if (using) {
+        // A chain of using has one column of each name: the cell of the nearest sheet that has one.
+        const names = using.map(({ columnid }) => columnid);
+        const sheets = names.map((name) => {
+          let from = at - 1;
+          while (this.joins[from - first]?.using?.some(({ columnid }) => columnid === name)) from--;
+          return query.sources.slice(from, at).reverse();
+        });
+        const cells = (sheetsOf) => (p) => {
+          const parts = names.map((name, n) =>
+            sheetsOf(n).map(({ alias, tableid }) => alasql.utils.getValueOf(p[alias || tableid][name])).find((v) =>
+              !none(v)
+            )
+          );
+          return parts.some(none) ? null : JSON.stringify(parts.map((v) => String(text(v))));
+        };
+        keyed(source, cells((n) => sheets[n]), cells(() => [source]));
+      } else if (source.optimization === "ix") { keyed(source, source.onleftfn, source.onrightfn); }
     }
   };
   // A sign makes a 0 of a blank.
@@ -4762,7 +4808,7 @@ export const register = (alasql) => {
     const d = truncate("day", date("iso_week", ts));
     // Thursday of this ISO week decides which year the week belongs to.
     d.setUTCDate(d.getUTCDate() + 3 - ((d.getUTCDay() + 6) % 7));
-    const jan4 = new Date(Date.UTC(d.getUTCFullYear(), 0, 4));
+    const jan4 = utc(d.getUTCFullYear(), 0, 4);
     return 1 + Math.round((d.getTime() - jan4.getTime()) / (7 * DAY) + ((jan4.getUTCDay() + 6) % 7) / 7);
   };
   fn.fiscal_year = (ts, start) => {

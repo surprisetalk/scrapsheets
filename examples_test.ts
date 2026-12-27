@@ -1120,6 +1120,9 @@ Deno.test("a query reads the same dates whatever zone its host is in, in both en
     ["datediff(year, '2000-01-01', '2099-12-31')", 99],
     ["datediff(YEAR, '2026-01-01', '2025-01-02')", 0],
     ["datediff(year, '0001-01-01', '2026-01-01')", 2025],
+    ["date_trunc('year', '0050-06-15')", "0050-01-01T00:00:00.000Z"],
+    ["date_trunc('week', '0050-06-15')", "0050-06-13T00:00:00.000Z"],
+    ["iso_week('0050-01-05')", 1],
     ["dateadd(month, 1, '0050-01-31')", "0050-02-28T00:00:00.000Z"],
     ["cast('2026-01-01' as date)", "26.01.01"],
     ["cast('2026-01-01' as datetime)", "2026.01.01 00:00:00.000"],
@@ -1210,6 +1213,38 @@ Deno.test("a join never pairs two blank keys, and reads any word as a key, in bo
       const three = [...rows(), [{ i: 9 }]];
       assertThrows(() => engine(`select a.i from ${from}`, three), Error, "A query cannot hold", `${name}: ${from}`);
     }
+    // Two dates are equal when they are one instant, wherever they are compared, and an invalid one equals nothing.
+    const day = (i: number, d: string) => ({ i, k: 1, d, t: new Date(d) });
+    const days = () => [[day(1, "2026-01-01"), day(2, "2026-01-02")], [day(1, "2026-01-01"), day(3, "2026-01-03")]];
+    for (
+      const [from, want] of [
+        ["? a join ? b on date(a.d) = date(b.d) and a.k = b.k", [1]],
+        ["? a, ? b where date(a.d) = date(b.d)", [1]],
+        ["? a, ? b where a.t = b.t", [1]],
+        ["? a, ? b where a.t = '2026-01-01T00:00:00.000Z' and b.i = 3", [1]],
+        ["? a, ? b where date(a.d) <> date(b.d) and b.i = 1", [2]],
+        ["? a, ? b where date(a.d) = date('2026-01-02') and b.i = 1", [2]],
+        ["? a, ? b where a.t in (date(b.d), date('2026-01-02')) and b.i = 1", [1, 2]],
+        ["? a where a.t in (select t from ? b)", [1]],
+        ["? a where a.t not in (select t from ? b)", [2]],
+        ["? a where a.t in (select b.t from ? b where b.k = a.k)", [1]],
+        ["? a, ? b where dateadd(year, 999999, a.d) = dateadd(year, 999999, b.d)", []],
+        ["? a join ? b on dateadd(year, 999999, a.d) = dateadd(year, 999999, b.d)", []],
+      ] as [string, number[]][]
+    ) {
+      const got = (engine(`select a.i from ${from}`, days()) as { data: Row[] }).data;
+      assertEquals(got.map(({ i }) => i), want, `${name}: ${from}`);
+    }
+    // AlaSQL marks each row of a right join that it matched, and the mark is no column.
+    const marked = "select * from ? a right join ? b on a.k = b.k";
+    assertEquals(
+      engine(marked, [[{ i: 1, k: 1 }, { i: 2, k: 1 }], [{ j: 5, k: 1 }, { j: 6, k: 7 }]]).data,
+      [{ i: 1, k: 1, j: 5 }, { i: 2, k: 1, j: 5 }, { j: 6, k: 7 }],
+      name,
+    );
+    // A chain of using reads the column from the last sheet that has a cell.
+    const merged = "select a.i, c.m from ? a left join ? b using k left join ? c using k";
+    assertEquals(engine(merged, [[{ i: 1, k: 1 }], [{ j: 6, k: 7 }], [{ m: 8, k: 1 }]]).data, [{ i: 1, m: 8 }], name);
     // A row the first join did not match has no key for the second.
     const chained = "select a.i, c.v from ? a left join ? b on a.i = b.i left join ? c on c.i = b.z";
     const got = (engine(chained, [[{ i: 1 }], [{ i: 2, z: 5 }], [{ v: "no key" }]]) as { data: Row[] }).data;
