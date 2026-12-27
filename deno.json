@@ -2,7 +2,8 @@
   "lock": { "frozen": true },
   "nodeModulesDir": "none",
   "unstable": [
-    "raw-imports"
+    "raw-imports",
+    "worker-options"
   ],
   "tasks": {
     "build": "mkdir -p dist && cp src/* dist && deno run --cached-only -A npm:elm@0.19.2-0 make src/Main.elm --output=dist/index.js",

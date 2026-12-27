@@ -732,6 +732,14 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
   a `using`, or of an `on` that is one equality, and there `2` pairs with `"2"`; anywhere else the two differ.
   `checkParts()` refuses a semi or an anti join, and a right or an outer join after another join: AlaSQL answers them
   with wrong rows. `datediff()` counts whole months, quarters and years by the calendar, as `dateadd()` adds them.
+- On the server a query runs in `engine.ts`, a Web Worker with `permissions: "none"`, from the source that `main.ts`
+  read at its start. `evaluate()` in `main.ts` gives it the plan and the rows, takes one answer and ends it, at
+  `MAX_QUERY_MS` at the latest; one spare waits started. At most `ENGINES_MAX` run at once, over `MAX_QUERY_ROWS` rows
+  together. Of the waiting queries, the account with the fewest running goes first; one that waits `MAX_QUERY_MS` gets a
+  503, and one past `WAITING_MAX` of its account a 429. A query that runs out of memory still ends the server: a worker
+  shares its process, so the row and join caps are the guard, and one query over `MAX_QUERY_ROWS` wide rows comes near
+  the unit's 1 GB. `main.ts` never runs AlaSQL. The page runs a query on its own thread, where `confine()` is the only
+  guard.
 - Guards: `checkQueryRows()` caps rows loaded; `checkJoinRows()` caps each from clause's product at `MAX_JOIN_ROWS`; the
   arms of the statement's own `union all` add, and any other set operator multiplies; `range()` is refused; a `series()`
   counts its days, or `SERIES_DAYS` when `seriesEnd()` cannot date an end (a literal, `now()` or its synonyms, one
@@ -1158,11 +1166,6 @@ One file on purpose; the header comment says why. The `// ---` sections, in file
 ## TODO
 
 A queue, not a history. An item with one code site is a `TODO:` comment at that site.
-
-- TODO: A query runs in a process that holds no secret, so a hole in the engine reaches nothing.
-  1. Run `ala()` in a `Worker` with `deno: { permissions: "none" }`, which needs `--unstable-worker-options` in the
-     `serve` task. `confine()` stays: it is the only guard on the page.
-  2. End the worker at `MAX_QUERY_MS`. That also stops a runaway query, which now holds the one thread past its 504.
 
 - TODO: `deno task test` finishes in under 10 s on pc, and with another project's tests running on the Mac or on pc.
   1. Find the bottleneck first: time each jsdom file inside the parallel run, not alone. Each test in sync, library,

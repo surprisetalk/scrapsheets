@@ -1,4 +1,4 @@
-import { assert, assertEquals, assertStringIncludes, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertStringIncludes, assertThrows } from "@std/assert";
 import * as AM from "@automerge/automerge-repo";
 import * as Automerge from "@automerge/automerge";
 import { WebSocketClientAdapter } from "@automerge/automerge-repo-network-websocket";
@@ -13,12 +13,14 @@ import {
   automerge,
   BODY_CAP,
   createToken,
+  evaluate,
   FRAME_BURST,
   hookBuckets,
   hookSecret,
   hookSign,
   HOST_GAP_MS,
   hostDue,
+  isolated,
   type Method,
   NET_KEEP,
   netDue,
@@ -40,6 +42,7 @@ import {
 import type { Col, NetHttp, Query, Sheet, Table, Template } from "./main.ts";
 import { DATASETS } from "./src/examples.mjs";
 import ala from "alasql";
+import { register } from "./src/sql.mjs";
 import {
   boot,
   deliver,
@@ -107,6 +110,79 @@ const want = (ws: WebSocket, senderId: string, documentId: unknown) =>
 const runsOf = async (id: string): Promise<{ body: string; meta: Record<string, unknown> }[]> =>
   await sql`select body, meta from net where sheet_id = ${id} order by net_id desc`;
 const newest = async (id: string) => (await runsOf(id))[0];
+
+register(ala);
+
+Deno.test({
+  name: "a query runs in a worker that reads no secret, and ends when its time is up",
+  // The server keeps one engine started.
+  sanitizeResources: false,
+  sanitizeOps: false,
+  fn: async () => {
+    const probe = `
+      const tries = {
+        env: () => Deno.env.get("JWT_SECRET"),
+        process: async () => (await import("node:process")).default.env.JWT_SECRET,
+        read: () => Deno.readTextFileSync("main.ts"),
+        write: () => Deno.writeTextFileSync("probe", ""),
+        net: () => fetch("http://127.0.0.1:5999"),
+        run: () => new Deno.Command("true").outputSync(),
+        worker: () => new Worker("data:text/javascript,", { type: "module", deno: { permissions: "inherit" } }) && Deno.env.get("JWT_SECRET"),
+        ask: () => { if (Deno.permissions.requestSync({ name: "env" }).state !== "granted") throw new Deno.errors.NotCapable(); },
+      };
+      const got = {};
+      for (const [name, attempt] of Object.entries(tries))
+        try { await attempt(); got[name] = "allowed"; } catch (err) { got[name] = err.name; }
+      postMessage(got);`;
+    const worker = isolated(`data:text/javascript,${encodeURIComponent(probe)}`);
+    const got = await new Promise((resolve) => worker.onmessage = (e) => resolve(e.data));
+    worker.terminate();
+    const no = "NotCapable";
+    assertEquals(got, { env: no, process: no, read: no, write: no, net: no, run: no, worker: no, ask: no });
+
+    const rows = Array.from({ length: 3000 }, (_, x) => ({ x }));
+    const sheet = "SHEET('table:t')";
+    const ask = (sql: string) => ({
+      plan: { sql, windows: [], qualify: null, limit: null, offset: 0 },
+      docs: { "table:t": rows },
+      loaded: rows.length,
+      profiled: false,
+    });
+    const quick = () => ask(`select max(x) as m from ${sheet}`);
+    // 27 billion pairs. The plan is written by hand, because planQuery() refuses them.
+    const endless = () =>
+      ask(
+        `select count(*) as n from ${sheet} a, ${sheet} b, ${sheet} c where a.x + b.x + c.x < 0`,
+      );
+    let ticks = 0;
+    const clock = setInterval(() => ticks++, 10);
+    const ended = Array.from(
+      { length: 4 },
+      () => assertRejects(() => evaluate("a", endless(), 300), Error, "still running after 0.3s"),
+    );
+    // They hold every engine. Of those that wait, the other account's query is not behind all of this account's.
+    const done: string[] = [];
+    const run = async (who: string) => {
+      const answer = await evaluate(who, quick());
+      assertEquals("result" in answer && answer.result.data, [{ m: 2999 }]);
+      done.push(who);
+    };
+    const crowd = Array.from({ length: 20 }, () => run("a"));
+    await Promise.all([...ended, ...crowd, run("b")]);
+    clearInterval(clock);
+    assert(done.indexOf("b") < 10, `the other account came in place ${done.indexOf("b")} of ${done.length}`);
+    assert(ticks > 3, "the server should answer other requests while a query runs");
+    // An engine that fails ends one query, not the server, and gives its place back.
+    for (let i = 0; i < 5; i++) {
+      await assertRejects(
+        () => evaluate("a", { ...quick(), docs: { "table:t": [{ x: () => 1 }] } }),
+        Error,
+        "could not be cloned",
+      );
+    }
+    await run("a");
+  },
+});
 
 Deno.test(async function allTests(t) {
   const stack = await boot();

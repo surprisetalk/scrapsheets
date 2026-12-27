@@ -22,7 +22,6 @@ import * as AM from "@automerge/automerge-repo";
 import type { AnyDocumentId } from "@automerge/automerge-repo";
 import { NodeWSServerAdapter } from "@automerge/automerge-repo-network-websocket";
 import { NodeFSStorageAdapter } from "@automerge/automerge-repo-storage-nodefs";
-import ala from "alasql";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 // Pure JS, so there is no WASM to instantiate on a cold start, and it matched
 // html5ever on every malformed table tried -- an implicitly closed `<tr>`, a
@@ -30,11 +29,13 @@ import { XMLParser, XMLValidator } from "fast-xml-parser";
 // "never hand-roll anything that parses" is about.
 import { parseHTML } from "linkedom";
 import * as path from "@std/path";
+import type { Answer, Ask, Plan } from "./engine.ts";
+import engineSource from "./engine.ts" with { type: "text" };
 import examplesSql from "./examples.sql" with { type: "text" };
+import sqlSource from "./src/sql.mjs" with { type: "text" };
 import { DATASETS } from "./src/examples.mjs";
 import { PORTALS } from "./src/portals.mjs";
 import {
-  applyWindows,
   bound,
   CANONICAL_TYPES,
   canonicalType,
@@ -70,7 +71,6 @@ import {
   PROFILE_COLUMNS,
   profileRef,
   profileRows,
-  register,
   scanRefs,
   selectTypes,
   show,
@@ -330,31 +330,112 @@ const rateLimit = (identifier: string, buckets = rateLimitBuckets): boolean => {
 // wants a different one.
 export const RATE_LIMIT_KEYS_MAX = 10_000;
 
-ala.options.modifier = "RECORDSET";
-register(ala);
+// --- the query engine
+//
+// A query is a stranger's code, and AlaSQL compiles it to JavaScript. It runs in a worker that may read no variable, file
+// or address, and that has never seen another query's rows.
+// NOTE: A worker per query. Alternative: one worker for all. It saves the start, about 0.1 s of CPU, but a query that
+// breaks out of the engine could then read and change the answers of every later one.
+// NOTE: A Web Worker. Alternative: a subprocess. It also survives a query that runs out of memory, but the server would
+// need the right to run programs. A worker of node:worker_threads ignores `permissions` and reads everything.
+export const isolated = (url: string) => new Worker(url, { type: "module", deno: { permissions: "none" } });
+const script = (text: string, type: string) => URL.createObjectURL(new Blob([text], { type }));
+// NOTE: The worker runs the source that this process read when it started. Alternative: the file's own URL. The server
+// runs from the clone, so each save of a file would then reach the running server, and a broken one would stop it.
+const ENGINE = script(
+  engineSource.replace('"./src/sql.mjs"', JSON.stringify(script(sqlSource, "text/javascript"))),
+  "application/typescript",
+);
+const start = () => {
+  const worker = isolated(ENGINE);
+  const broken = new Promise<never>((_, reject) => {
+    // An error with no listener ends the server.
+    worker.onerror = (e) => {
+      e.preventDefault();
+      reject(new Error(`The query engine stopped: ${e.message}`));
+    };
+  });
+  broken.catch(() => {});
+  return { worker, broken };
+};
+// One waits started, so a query that comes alone does not wait for the engine to load.
+let spare = start();
 
-// The page resolves @sheet refs the same way (src/index.html), so both engines
-// run byte-identical SQL. Rows travel in params[0] rather than a module-level
-// cache: the server runs concurrent requests, and params are per-call.
-ala.from.SHEET = (
-  id: unknown,
-  _opts: unknown,
-  cb: unknown,
-  idx: unknown,
-  query: unknown,
-) => {
-  const loaded = (query as { params?: Record<string, Row[]>[] })?.params?.[0] ?? {};
-  const rows = loaded[id as string];
-  if (!rows) {
-    const hit = nearest(String(id), Object.keys(loaded));
-    bad(400, `I could not load the sheet "@${id}".`, {
-      "Did you mean": hit ? `@${hit}` : undefined,
-      Loaded: hit ? undefined : Object.keys(loaded).join(", ") || "(no @sheet is referenced)",
-      Source: "the @sheet refs in this query",
-      Fix: hit ? `write @${hit} instead` : "reference the sheet as @type:doc_id so it loads before the query runs",
+// Each running query holds a second copy of its rows and the unit has 1 GB, so together they load no more than one query
+// may. Of those that wait, the account with the fewest running goes first, and then the oldest.
+const ENGINES_MAX = 4;
+const WAITING_MAX = 100;
+type Turn = { who: string; loaded: number };
+const running = new Set<Turn>();
+const waiting = new Map<Turn, () => void>();
+const admit = () => {
+  const busy = (who: string) => [...running].filter((turn) => turn.who === who).length;
+  while (waiting.size && running.size < ENGINES_MAX) {
+    const [turn, enter] = [...waiting].reduce((a, b) => busy(b[0].who) < busy(a[0].who) ? b : a);
+    const loaded = [...running].reduce((n, one) => n + one.loaded, turn.loaded);
+    if (running.size && loaded > MAX_QUERY_ROWS) return;
+    waiting.delete(turn);
+    running.add(turn);
+    enter();
+  }
+};
+const within = async <T>(ms: number, work: Promise<T>, status: Status, headline: string, fields: () => Fields) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<"late">((resolve) => timer = setTimeout(() => resolve("late"), ms));
+  const first = await Promise.race([work, late]).finally(() => clearTimeout(timer));
+  return first === "late" ? bad(status, headline, fields()) : first as T;
+};
+
+export const evaluate = async (who: string, ask: Ask, ms = MAX_QUERY_MS): Promise<Answer> => {
+  const mine = [...waiting.keys()].filter((turn) => turn.who === who).length;
+  if (mine >= WAITING_MAX) {
+    bad(429, "This account has too many queries waiting.", {
+      Received: `${mine} queries of this account already wait`,
+      Limit: `${WAITING_MAX} waiting queries per account`,
+      Source: "the query engine",
+      Fix: "wait for an answer before you send the next query",
     });
   }
-  return typeof cb === "function" ? cb(rows, idx, query) : rows;
+  const turn = { who, loaded: ask.loaded };
+  try {
+    const entered = new Promise<void>((enter) => waiting.set(turn, enter));
+    admit();
+    await within(ms, entered, 503, "The server is busy with other queries.", () => ({
+      Received: `no free engine in ${ms / 1000}s, with ${running.size} queries running`,
+      Limit: `${ENGINES_MAX} queries at once, over ${MAX_QUERY_ROWS} loaded rows together`,
+      Source: "the query engine",
+      Fix: "run the query again in a minute",
+    }));
+    const { worker, broken } = spare;
+    try {
+      spare = start();
+      const answer = new Promise<Answer>((resolve, reject) => {
+        worker.onmessage = ({ data }) => resolve(data);
+        worker.onmessageerror = () => reject(new Error("The query engine sent an answer that cannot be read."));
+      });
+      worker.postMessage(ask);
+      // The worker has its copy, and a large sheet is not held twice. A profile still counts its rows.
+      if (!ask.profiled) { for (const id in ask.docs) delete ask.docs[id]; }
+      return await within(
+        ms,
+        Promise.race([answer, broken]),
+        504,
+        "This query ran longer than one request is allowed.",
+        () => ({
+          Received: `still running after ${ms / 1000}s over ${ask.loaded} loaded rows`,
+          Limit: `${ms / 1000}s per query`,
+          Source: "the SQL in this query sheet",
+          Fix: "narrow the joins, or filter each @sheet in its own query sheet first",
+        }),
+      );
+    } finally {
+      worker.terminate();
+    }
+  } finally {
+    waiting.delete(turn);
+    running.delete(turn);
+    admit();
+  }
 };
 
 type Tag<T extends string, X extends Row[]> = {
@@ -1014,13 +1095,7 @@ const executeSql = async (
   // Everything the engine cannot be trusted with, in the order it has to happen.
   // planQuery is shared with the page, which is what keeps that order one fact
   // rather than two.
-  let plan: {
-    sql: string;
-    windows: { fn: string; alias: string; args: string[] }[];
-    qualify: string | null;
-    limit: number | null;
-    offset: number;
-  };
+  let plan: Plan;
   try {
     plan = await timed(stages, "plan", loaded, () => planQuery(scanned, cells, docs, colsOf), () => loaded);
   } catch (err) {
@@ -1037,62 +1112,15 @@ const executeSql = async (
     nameToType[w.alias] = declared ?? (fractional && followed === "int" ? "num" : followed);
   }
 
-  let result: { columns: { columnid: string }[]; data: Record<string, unknown>[] };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    // The engine is single-threaded JS and cannot be interrupted, so this bounds
-    // how long the caller waits, not how long the CPU burns. checkQueryRows above
-    // is the guard that actually keeps a runaway from starting. The page has no
-    // equivalent: there is no other request waiting on it.
-    result = await timed(
-      stages,
-      "engine",
-      loaded,
-      () =>
-        Promise.race<typeof result>([
-          ala(plan.sql, [docs]),
-          new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () =>
-                reject(
-                  new HTTPException(504, {
-                    message: explain(`This query ran longer than one request is allowed.`, {
-                      Received: `still running after ${MAX_QUERY_MS / 1000}s over ${loaded} loaded rows`,
-                      Limit: `${MAX_QUERY_MS / 1000}s per query`,
-                      Source: "the SQL in this query sheet",
-                      Fix: "narrow the joins, or filter each @sheet in its own query sheet first",
-                    }),
-                  }),
-                ),
-              MAX_QUERY_MS,
-            );
-          }),
-        ]),
-      (r: typeof result) => r.data.length,
-    );
-  } catch (err) {
-    // An AlaSQL parse error used to surface as a generic 500. Say where it is.
-    if (err instanceof HTTPException) throw err;
-    throw new HTTPException(400, { message: formatQueryError(err, query) });
-  } finally {
-    clearTimeout(timer);
+  const answer = await evaluate(c.get("usr_id"), { plan, docs, loaded, profiled: !!stages });
+  if ("failed" in answer) {
+    throw new HTTPException(400, {
+      message: answer.failed === "engine" ? formatQueryError(new Error(answer.why), query) : answer.why,
+    });
   }
-  let { columns: cols, data: rows } = result;
+  const { columns: cols, data: rows } = answer.result;
+  stages?.push(...answer.stages);
   try {
-    if (plan.windows.length) {
-      ({ columns: cols, data: rows } = await timed(
-        stages,
-        "windows",
-        rows.length,
-        () =>
-          applyWindows(
-            result,
-            plan,
-            (q: string, params: unknown[]) => (ala(q, params) as { data: Record<string, unknown>[] }).data,
-          ),
-        (r: typeof result) => r.data.length,
-      ));
-    }
     checkResultColumns(cols, rows, known, query);
   } catch (err) {
     return asBadRequest(err);

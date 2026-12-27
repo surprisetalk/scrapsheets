@@ -1282,8 +1282,8 @@ export const checkConstraints = (id, cols, rows, touched) => {
 //
 // A single-threaded engine cannot be preempted mid-query, so the only guard that
 // actually prevents a runaway is the one applied before the engine starts: cap
-// the rows loaded, not the time spent. MAX_QUERY_MS bounds how long a caller
-// waits for an answer; the work itself still finishes in the background.
+// the rows loaded, not the time spent. On the server MAX_QUERY_MS ends the
+// worker that runs the query; the page has no such end.
 //
 // Loaded rows are not the whole cost: a join walks the product of its inputs,
 // and a five-way self-join of a 200-row sheet is three hundred billion pairs
@@ -3388,8 +3388,8 @@ export const planQuery = (sql, cells, docs, colsOf) => {
 // --- registration
 
 // AlaSQL compiles a statement to JavaScript text, and most names and literals go into it as they were written. A query is
-// a stranger's: on the server it would run beside every account's rows and the signing keys, on the page beside the
-// reader's session. So a parsed statement is read before it is compiled, and only what is known to be data passes.
+// a stranger's: on the page it would run beside the reader's session. On the server it runs in a worker that reads
+// nothing but its own rows. So a parsed statement is read before it is compiled, and only what is known to be data passes.
 // NOTE: A list of the parts a query may hold. Alternative: a list of the parts it may not. Each part nobody thought of is then a way in, and AlaSQL has raw JavaScript literals, file readers, shared tables and method calls.
 const PARTS = [
   "Select",
