@@ -3501,6 +3501,52 @@ const confine = (alasql) => {
       return spell.call(this).replaceAll("\t", "\\t");
     };
   }
+  // AlaSQL finds a joined row by its key's text in a plain object: a blank key would match a blank one, and the word
+  // constructor would match a function. So a key starts with =, and a blank one is a word that the other side lacks.
+  const none = (v) => v === null || v === undefined || Number.isNaN(v);
+  const text = (v) => typeof v === "object" && !(v instanceof Date) ? JSON.stringify(v) : v;
+  const keyed = (source, left, right) => {
+    const key = (read, side) =>
+      read && ((...at) => {
+        const v = read(...at);
+        return none(v) ? side : `=${text(v)}`;
+      });
+    source.onleftfn = key(left, "left");
+    source.onrightfn = key(right, "right");
+  };
+  // To join `from a, b`, AlaSQL tests each equality of the where on one sheet before it reads the next. It finds a column
+  // only bare or under an operator, so one inside a call, brackets, a sign or a case would be read too early.
+  const { compileWhereJoins } = yy.Select.prototype;
+  const visible = (part) =>
+    literal(part) || (part instanceof yy.Column && !!part.tableid) ||
+    (part instanceof yy.Op && visible(part.left) && visible(part.right));
+  yy.Select.prototype.compileWhereJoins = function (query) {
+    const kept = [];
+    for (const left = [this.where?.expression]; left.length;) {
+      const part = left.pop();
+      if (!(part instanceof yy.Op)) continue;
+      if (part.op === "AND") left.push(part.right, part.left);
+      else if (part.op === "=" && visible(part.left) && visible(part.right)) kept.push(part);
+    }
+    if (!kept.length) return;
+    const loose = query.sources.filter((source) => !source.onleftfn);
+    compileWhereJoins.call({ where: kept.reduce((left, right) => new yy.Op({ left, op: "AND", right })) }, query);
+    for (const source of loose) keyed(source, source.onleftfn, source.onrightfn);
+  };
+  const { compileJoins } = yy.Select.prototype;
+  yy.Select.prototype.compileJoins = function (query) {
+    const first = query.sources.length;
+    compileJoins.call(this, query);
+    for (const [i, { using }] of this.joins.entries()) {
+      const source = query.sources[first + i], before = query.sources[first + i - 1];
+      const cells = ({ alias, tableid }) => (p) => {
+        const parts = using.map(({ columnid }) => p[alias || tableid][columnid]);
+        return parts.some(none) ? null : JSON.stringify(parts.map((v) => String(text(v))));
+      };
+      if (using) keyed(source, cells(before), cells(source));
+      else if (source.optimization === "ix") keyed(source, source.onleftfn, source.onrightfn);
+    }
+  };
   // A sign makes a 0 of a blank.
   const sign = yy.UniOp.prototype.toJS;
   yy.UniOp.prototype.toJS = function (...at) {
@@ -4668,8 +4714,15 @@ export const register = (alasql) => {
     return counted("dateadd", "units", "dateadd(day, 7, created_at)", n, () => read("dateadd", v, move));
   };
   std.DATEDIFF = (period, a, b) => {
-    const ms = span("datediff", period);
-    return read("datediff", a, (from) => read("datediff", b, (to) => Math.trunc((to - from) / ms)));
+    const ms = span("datediff", period), size = { year: 12, quarter: 3, month: 1 }[period.toLowerCase()];
+    // NOTE: It counts whole months, so it undoes dateadd(). Alternative: the month boundaries crossed, as SQL Server counts. January 31 to February 1 would then be a month.
+    const months = (from, to) => {
+      const n = (to.getUTCFullYear() - from.getUTCFullYear()) * 12 + to.getUTCMonth() - from.getUTCMonth();
+      const at = shift("month", n, from);
+      return to >= from ? n - (at > to) : n + (at < to);
+    };
+    const count = (from, to) => Math.trunc(size ? months(from, to) / size : (to - from) / ms) + 0;
+    return read("datediff", a, (from) => read("datediff", b, (to) => count(from, to)));
   };
   std.CONVERT = (v, to) => {
     const type = to.dbtypeid?.toUpperCase();

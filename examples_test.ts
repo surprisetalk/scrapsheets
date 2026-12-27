@@ -1110,6 +1110,15 @@ Deno.test("a query reads the same dates whatever zone its host is in, in both en
     ["datediff(hour, '2026-01-01', '2026-01-01 05:00:00')", 5],
     ["datediff(second, '1950-01-01', '2026-01-01')", 2398377600],
     ["datediff(millisecond, '2026-01-01', '2026-02-01')", 2678400000],
+    ["datediff(month, '2026-02-01', '2026-03-01')", 1],
+    ["datediff(month, '2026-01-01', '2026-01-31')", 0],
+    ["datediff(month, '2026-01-31', '2026-02-28')", 1],
+    ["datediff(month, '2026-03-15', '2026-01-16')", -1],
+    ["datediff(month, '2026-01-15 09:00:00', '2026-02-15 08:00:00')", 0],
+    ["datediff(quarter, '2025-11-30', '2026-02-28')", 1],
+    ["datediff(year, '2024-02-29', '2025-02-28')", 1],
+    ["datediff(year, '2000-01-01', '2099-12-31')", 99],
+    ["datediff(YEAR, '2026-01-01', '2025-01-02')", 0],
     ["cast('2026-01-01' as date)", "26.01.01"],
     ["cast('2026-01-01' as datetime)", "2026.01.01 00:00:00.000"],
     ["hour(cast('2026-01-01 07:00:00' as datetime))", 7],
@@ -1125,6 +1134,62 @@ Deno.test("a query reads the same dates whatever zone its host is in, in both en
   for (const [zone, , ...got] of rows) {
     const named = got.map((v, i) => [wants[i]?.[0] ?? `clock ${i - wants.length}`, v]);
     assertEquals(named, [...wants, ...[0, 1, 2, 3, 4].map((i) => [`clock ${i}`, true])], String(zone));
+  }
+});
+
+Deno.test("a where over two sheets reads a column inside a call, brackets, a sign or a case, in both engines", () => {
+  const rows = () => [[{ i: 1, x: 5 }, { i: 2, x: 7 }, { i: null, x: null }], [{ i: 1, y: 5 }, { i: 2, y: 9 }]];
+  for (const [name, engine] of engines) {
+    for (
+      const [where, want] of [
+        ["a.i = b.i", [[1, 1], [2, 2]]],
+        ["a.i = (b.i)", [[1, 1], [2, 2]]],
+        ["(a.i) = b.i", [[1, 1], [2, 2]]],
+        ["a.i = abs(b.i)", [[1, 1], [2, 2]]],
+        ["a.i = -(-b.i) and b.i = 1", [[1, 1]]],
+        ["a.i = case when b.i = 1 then 2 else 1 end", [[1, 2], [2, 1]]],
+        ["a.i = cast(b.i as int)", [[1, 1], [2, 2]]],
+        ["a.i = 3 - (b.i)", [[1, 2], [2, 1]]],
+        ["a.x > 0 = (b.y - 5 > 0)", [[1, 2], [2, 2]]],
+        ["a.i = (select max(1))", [[1, 1], [1, 2]]],
+        ["a.i = 2 and b.y = 9", [[2, 2]]],
+      ] as [string, number[][]][]
+    ) {
+      const got = (engine(`select a.i, b.i as j from ? a, ? b where ${where}`, rows()) as { data: Row[] }).data;
+      assertEquals(got.map(({ i, j }) => [i, j]), want, `${name}: ${where}`);
+    }
+  }
+});
+
+Deno.test("a join never pairs two blank keys, and reads any word as a key, in both engines", () => {
+  const rows = () => [
+    [{ i: 1, k: "constructor" }, { i: null, k: "x" }, { i: 3, k: null }],
+    [{ i: 1, k: "constructor" }, { i: null, k: "x" }, { i: 4, k: null }],
+  ];
+  const both = [1, 1], left = [[null, null], [3, null]], right = [[null, null], [null, 4]];
+  for (const [name, engine] of engines) {
+    for (
+      const [from, want] of [
+        ["? a join ? b on a.i = b.i", [both]],
+        ["? a join ? b on a.i = (b.i)", [both]],
+        ["? a join ? b on b.k = lower(a.k)", [both, [null, null]]],
+        ["? a join ? b on a.i = b.i and a.k = b.k", [both]],
+        ["? a, ? b where a.k = b.k", [both, [null, null]]],
+        ["? a left join ? b on a.i = b.i", [both, ...left]],
+        ["? a right join ? b on a.i = b.i", [both, ...right]],
+        ["? a outer join ? b on a.i = b.i", [both, ...left, ...right]],
+        ["? a join ? b using i", [both]],
+        ["? a join ? b using i, k", [both]],
+        ["? a left join ? b using i, k", [both, ...left]],
+      ] as [string, (number | null)[][]][]
+    ) {
+      const got = (engine(`select a.i as l, b.i as r from ${from}`, rows()) as { data: Row[] }).data;
+      assertEquals(got.map(({ l, r }) => [l ?? null, r ?? null]), want, `${name}: ${from}`);
+    }
+    // A row the first join did not match has no key for the second.
+    const chained = "select a.i, c.v from ? a left join ? b on a.i = b.i left join ? c on c.i = b.z";
+    const got = (engine(chained, [[{ i: 1 }], [{ i: 2, z: 5 }], [{ v: "no key" }]]) as { data: Row[] }).data;
+    assertEquals(got.map(({ v }) => v), [undefined], name);
   }
 });
 
