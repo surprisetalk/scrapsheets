@@ -1235,6 +1235,28 @@ Deno.test("a join never pairs two blank keys, and reads any word as a key, in bo
       const got = (engine(`select a.i from ${from}`, days()) as { data: Row[] }).data;
       assertEquals(got.map(({ i }) => i), want, `${name}: ${from}`);
     }
+    for (
+      const [code, want] of [
+        ["select i from ? where date(d) < (select max(date(d)) from ?)", [1]],
+        ["select i from ? where t >= (select min(date(d)) from ?)", [1, 2]],
+        ["select i from ? where date(d) between (select min(date(d)) from ?) and date('2026-01-01')", [1]],
+        ["select i from ? where date(d) = (select max(date(d)) from ?)", [2]],
+        ["select i from ? where date(d) > any (select date(d) from ?)", [2]],
+        ["select i from ? where date(d) <= all (select date(d) from ?)", [1]],
+        ["select i from ? where date(d) = any (select date(d) from ?)", [1, 2]],
+        ["select i from ? where i in (2, dateadd(year, 999999, d))", [2]],
+        ["select i from ? where i in (1, case when i = 1 then null else 2 end)", [1, 2]],
+        ["select case date(d) when date('2026-01-02') then 2 else 0 end as i from ?", [0, 2]],
+      ] as [string, number[]][]
+    ) {
+      const got = (engine(code, [days()[0], days()[0]]) as { data: Row[] }).data;
+      assertEquals(got.map(({ i }) => i), want, `${name}: ${code}`);
+    }
+    for (const [op, want] of [["union", [1, 2, 3]], ["except", [2]], ["intersect", [1]]] as [string, number[]][]) {
+      const got = engine(`select date(d) as d from ? ${op} select date(d) as d from ?`, days()) as { data: Row[] };
+      const dates = got.data.map(({ d }) => new Date(d as Date).toISOString().slice(0, 10)).sort();
+      assertEquals(dates, want.map((n) => `2026-01-0${n}`), `${name}: ${op}`);
+    }
     // AlaSQL marks each row of a right join that it matched, and the mark is no column.
     const marked = "select * from ? a right join ? b on a.k = b.k";
     assertEquals(
@@ -1245,6 +1267,9 @@ Deno.test("a join never pairs two blank keys, and reads any word as a key, in bo
     // A chain of using reads the column from the last sheet that has a cell.
     const merged = "select a.i, c.m from ? a left join ? b using k left join ? c using k";
     assertEquals(engine(merged, [[{ i: 1, k: 1 }], [{ j: 6, k: 7 }], [{ m: 8, k: 1 }]]).data, [{ i: 1, m: 8 }], name);
+    const across = "select a.i, b.m, c.n from ? a join ? b using k join ? c using j";
+    const spread = [[{ i: 1, k: 1, j: 9 }], [{ m: 2, k: 1 }], [{ n: 3, j: 9 }]];
+    assertEquals(engine(across, spread).data, [{ i: 1, m: 2, n: 3 }], name);
     // A row the first join did not match has no key for the second.
     const chained = "select a.i, c.v from ? a left join ? b on a.i = b.i left join ? c on c.i = b.z";
     const got = (engine(chained, [[{ i: 1 }], [{ i: 2, z: 5 }], [{ v: "no key" }]]) as { data: Row[] }).data;

@@ -3293,7 +3293,11 @@ export const kmeansSql = ({ source, key, columns, k }) => {
 
 /** A sheet's rows keyed by column name, which is the shape a query reads. */
 export const toRecords = ([cols, ...rows]) =>
-  rows.map((row) => Object.fromEntries(Object.values(cols).map((c) => [c.name, row[c.key] ?? null])));
+  rows.map((row) =>
+    Object.fromEntries(
+      Object.values(cols).map((c) => [c.name, row[c.key] instanceof Date ? row[c.key].toJSON() : row[c.key] ?? null]),
+    )
+  );
 
 /** Load every sheet a query names, in the order it names them.
  *
@@ -3500,34 +3504,33 @@ const confine = (alasql) => {
     part instanceof yy.NullValue ||
     (part instanceof yy.UniOp && part.op === "-" && part.right instanceof yy.NumValue);
   // Two Dates are two objects, so an equality reads each as its ISO text, and an invalid one as NaN, which equals nothing.
-  const { getValueOf, flatArray } = alasql.utils;
+  const { getValueOf } = alasql.utils;
   alasql.utils.getValueOf = (v) => v instanceof Date ? v.toJSON() ?? NaN : getValueOf(v);
-  alasql.utils.flatArray = (rows) => flatArray(rows).map(alasql.utils.getValueOf);
+  alasql.utils.instants = (rows) => alasql.utils.flatArray(rows).map(alasql.utils.getValueOf);
   const equalities = ["=", "<>", "!=", "IN", "NOT IN"];
   const comparable = (part) =>
-    Array.isArray(part)
-      ? part.map(comparable)
-      : literal(part) || part instanceof yy.Select
-      ? part
-      : { toJS: (...at) => `alasql.utils.getValueOf(${part.toJS(...at)})` };
-  alasql.utils.within = (value, set, want) =>
-    value === null || value === undefined || Number.isNaN(value)
-      ? undefined
-      : set.has(alasql.utils.getValueOf(value)) === want;
+    literal(part) ? part : { toJS: (...at) => `alasql.utils.getValueOf(${part.toJS(...at)})` };
+  alasql.utils.within = (value, set, want) => {
+    const v = alasql.utils.getValueOf(value);
+    return v === null || v === undefined || Number.isNaN(v) ? undefined : set.has(v) === want;
+  };
   yy.Op.prototype.toJS = function (...at) {
-    if (
-      (this.op === "IN" || this.op === "NOT IN") && Array.isArray(this.right) && this.right.length &&
-      this.right.every(literal)
-    ) {
-      const set = new Set(this.right.map((part) => part instanceof yy.UniOp ? -part.right.value : part.value));
-      return `alasql.utils.within(${this.left.toJS(...at)},alasql.sets[${alasql.sets.push(set) - 1}],${
-        this.op === "IN"
-      })`;
+    const { left, right, allsome } = this, listing = this.op === "IN" || this.op === "NOT IN";
+    if (listing && Array.isArray(right) && right.length) {
+      const set = right.every(literal)
+        ? `alasql.sets[${
+          alasql.sets.push(new Set(right.map((part) => part instanceof yy.UniOp ? -part.right.value : part.value))) - 1
+        }]`
+        : `new Set([${right.map((part) => comparable(part).toJS(...at)).join(",")}])`;
+      return `alasql.utils.within(${left.toJS(...at)},${set},${this.op === "IN"})`;
     }
-    if (equalities.includes(this.op)) {
-      const { left, right } = this;
+    if (equalities.includes(this.op) && right instanceof yy.Select && (listing || allsome)) {
+      // The rows of the subquery are read as the left side is. Any other operator needs its Dates as they are.
+      return toJS.apply(new yy.Op({ ...this, left: { toJS: () => "LEFT" } }), at)
+        .replaceAll("utils.flatArray", "utils.instants").replaceAll("LEFT", () => comparable(left).toJS(...at));
+    }
+    if (equalities.includes(this.op) && !Array.isArray(right))
       return toJS.apply(new yy.Op({ ...this, left: comparable(left), right: comparable(right) }), at);
-    }
     if (this.op !== "->") return toJS.apply(this, at);
     const js = (part) => typeof part === "object" ? part.toJS(...at) : JSON.stringify(part);
     return `alasql.utils.arrow(${js(this.left)},${js(this.right)})`;
@@ -3592,22 +3595,15 @@ const confine = (alasql) => {
           datafn(query, params, (rows, ...more) => cb(rows.map(hide), ...more), ...rest);
       }
       if (using) {
-        // A chain of using has one column of each name: the cell of the nearest sheet that has one.
-        const names = using.map(({ columnid }) => columnid);
-        const sheets = names.map((name) => {
-          let from = at - 1;
-          while (this.joins[from - first]?.using?.some(({ columnid }) => columnid === name)) from--;
-          return query.sources.slice(from, at).reverse();
-        });
-        const cells = (sheetsOf) => (p) => {
-          const parts = names.map((name, n) =>
-            sheetsOf(n).map(({ alias, tableid }) => alasql.utils.getValueOf(p[alias || tableid][name])).find((v) =>
-              !none(v)
-            )
+        // A chain of using has one column of each name: the cell of the nearest sheet that has the column.
+        const cells = (sheets) => (p) => {
+          const rows = sheets.map(({ alias, tableid }) => p[alias || tableid]);
+          const parts = using.map(({ columnid }) =>
+            alasql.utils.getValueOf(rows.find((row) => row && Object.hasOwn(row, columnid))?.[columnid])
           );
           return parts.some(none) ? null : JSON.stringify(parts.map((v) => String(text(v))));
         };
-        keyed(source, cells((n) => sheets[n]), cells(() => [source]));
+        keyed(source, cells(query.sources.slice(0, at).reverse()), cells([source]));
       } else if (source.optimization === "ix") { keyed(source, source.onleftfn, source.onrightfn); }
     }
   };
@@ -3616,6 +3612,12 @@ const confine = (alasql) => {
   yy.UniOp.prototype.toJS = function (...at) {
     if (this.op !== "-" && this.op !== "+") return sign.apply(this, at);
     return `(y=(${this.right.toJS(...at)}),y===undefined?y:y===null||y===""?null:${this.op}y)`;
+  };
+  const branch = yy.CaseValue.prototype.toJS;
+  yy.CaseValue.prototype.toJS = function (...at) {
+    if (!this.expression) return branch.apply(this, at);
+    const whens = this.whens.map((one) => ({ ...one, when: comparable(one.when) }));
+    return branch.apply(new yy.CaseValue({ ...this, expression: comparable(this.expression), whens }), at);
   };
   // Our own functions refuse a blank by name. Inside an aggregate that row has no value, so it is skipped.
   const call = yy.FuncValue.prototype.toJS;
@@ -4734,7 +4736,8 @@ export const register = (alasql) => {
   const read = (name, v, answer) => {
     if (absent(v)) return none(v);
     const got = answer(date(name.toLowerCase(), v));
-    return got instanceof Date ? Object.setPrototypeOf(got, iso) : got;
+    // A union, an except and an intersect compare two objects by their fields, and a bare Date has none.
+    return got instanceof Date ? Object.assign(Object.setPrototypeOf(got, iso), { ms: got.getTime() }) : got;
   };
   const parts = {
     YEAR: (d) => d.getUTCFullYear(),
