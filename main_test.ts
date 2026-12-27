@@ -4043,13 +4043,14 @@ Deno.test(async function allTests(t) {
         });
         assertEquals(counted.n, NET_KEEP, "a query over a log reads every row and not its first page");
         // A query is refused by the bytes of every log it reads, a query sheet's logs included, before it loads them.
+        // Every read of the long log here is refused or asks for its small rows: 64 MB of bodies cost ten times that to load.
         const heavy: string[] = [];
-        for (const _ of [0, 1]) {
+        for (const bodies of [1, 64]) {
           const { documentId } = automerge.create<Sheet>({ type: "net-hook", data: [] });
           await put(jwt, `/library/net-hook:${documentId}`, {});
           await sql`
             insert into net (sheet_id, method, body)
-            select ${`net-hook:${documentId}`}, 'POST', repeat('x', ${BODY_CAP}) from generate_series(1, 33)
+            select ${`net-hook:${documentId}`}, 'POST', repeat('x', ${BODY_CAP}) from generate_series(1, ${bodies}::int)
           `;
           heavy.push(`net-hook:${documentId}`);
         }
@@ -4060,22 +4061,25 @@ Deno.test(async function allTests(t) {
         await put(jwt, `/library/query:${nested.documentId}`, {});
         const under = await ask(jwt, `select count(*) as n from @${heavy[0]}`);
         assertEquals(under.status, 200, under.text);
-        assertEquals(JSON.parse(under.text).data[1].n, 33, "a log under the bound is read whole");
+        assertEquals(JSON.parse(under.text).data[1].n, 1, "a log under the bound is read whole");
         const over = await ask(
           jwt,
           `select count(*) as n from @${heavy[0]} union all select count(*) as n from @query:${nested.documentId}`,
         );
         assertEquals(over.status, 413, over.text.slice(0, 400));
-        for (const part of [`${66 * BODY_CAP} bytes`, `${64 * BODY_CAP} bytes`, heavy[1]])
+        for (const part of [`${65 * BODY_CAP} bytes`, `${64 * BODY_CAP} bytes`, heavy[1]])
           assertStringIncludes(over.text, part);
         // The log itself is held to the same bytes at every door that reads it whole.
         await sql`
-          insert into net (sheet_id, method, body)
-          select ${heavy[0]}, 'POST', repeat('x', ${BODY_CAP}) from generate_series(1, 32)
+          insert into net (sheet_id, method, body, created_at)
+          select ${
+          heavy[1]
+        }, 'POST', case g when 1 then repeat('x', ${BODY_CAP}) else '' end, now() - g * interval '1 day'
+          from generate_series(1, 16) g
         `;
         const read = (path: string) => app.request(path, { headers: { Authorization: `Bearer ${jwt}` } });
         const mcp = async (method: string, params: unknown) => {
-          const res = await app.request(`/mcp/${heavy[0]}`, {
+          const res = await app.request(`/mcp/${heavy[1]}`, {
             method: "POST",
             headers: { "Content-Type": "application/json", Authorization: `Bearer ${jwt}` },
             body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
@@ -4083,14 +4087,14 @@ Deno.test(async function allTests(t) {
           return await res.text();
         };
         const tool = (args: Record<string, unknown>) =>
-          mcp("tools/call", { name: "read_sheet", arguments: { sheet_id: heavy[0], ...args } });
+          mcp("tools/call", { name: "read_sheet", arguments: { sheet_id: heavy[1], ...args } });
         for (
           const text of [
-            await (await read(`/export/${heavy[0]}.csv`)).text(),
-            await (await read(`/sheet/${heavy[0]}?limit=65`)).text(),
-            await (await read(`/net/${heavy[0]}?limit=1000`)).text(),
-            await mcp("resources/read", { uri: `sheet://${heavy[0]}` }),
-            await mcp("prompts/get", { name: "describe_sheet", arguments: { sheet_id: heavy[0] } }),
+            await (await read(`/export/${heavy[1]}.csv`)).text(),
+            await (await read(`/sheet/${heavy[1]}?limit=65`)).text(),
+            await (await read(`/net/${heavy[1]}?limit=1000`)).text(),
+            await mcp("resources/read", { uri: `sheet://${heavy[1]}` }),
+            await mcp("prompts/get", { name: "describe_sheet", arguments: { sheet_id: heavy[1] } }),
             await tool({ limit: 1000 }),
           ]
         ) {
@@ -4098,19 +4102,19 @@ Deno.test(async function allTests(t) {
             assertStringIncludes(text.slice(0, 2000), part);
         }
         // The page it asks for is the page each door answers, and the last one is short.
-        const last = await read(`/sheet/${heavy[0]}?limit=50&offset=50`);
-        assertEquals([last.status, last.headers.get("content-range")], [200, "50-64/65"]);
+        const last = await read(`/sheet/${heavy[1]}?limit=50&offset=65`);
+        assertEquals([last.status, last.headers.get("content-range")], [200, "65-79/80"]);
         await last.body?.cancel();
-        const sheetful = await read(`/export/${heavy[0]}.csv?limit=50&offset=50`);
+        const sheetful = await read(`/export/${heavy[1]}.csv?limit=50&offset=65`);
         assertEquals([sheetful.status, (await sheetful.text()).trim().split("\n").length], [200, 16]);
-        assertStringIncludes((await tool({ limit: 1, offset: 64 })).slice(-300), "65");
+        assertStringIncludes((await tool({ limit: 1, offset: 79 })).slice(-300), "80");
         // The page is what is measured, so a long page of small rows is read out of a log over the bound.
         await sql`
           insert into net (sheet_id, method, body)
-          select ${heavy[0]}, 'POST', 'small' from generate_series(1, 100)
+          select ${heavy[1]}, 'POST', 'small' from generate_series(1, 100)
         `;
-        const small = await read(`/sheet/${heavy[0]}?limit=100`);
-        assertEquals([small.status, small.headers.get("content-range")], [200, "0-99/165"], "a page of small rows");
+        const small = await read(`/sheet/${heavy[1]}?limit=100`);
+        assertEquals([small.status, small.headers.get("content-range")], [200, "0-99/180"], "a page of small rows");
         await small.body?.cancel();
         for (
           const [qs, status] of [["limit=165", 413], ["limit=65&offset=x", 400], ["limit=65.5", 400], [
@@ -4118,7 +4122,7 @@ Deno.test(async function allTests(t) {
             400,
           ]]
         ) {
-          assertEquals((await read(`/sheet/${heavy[0]}?${qs}`)).status, status, String(qs));
+          assertEquals((await read(`/sheet/${heavy[1]}?${qs}`)).status, status, String(qs));
         }
         await sql`delete from net where sheet_id in ${sql(heavy)}`;
         // A sheet under the cap loses nothing.

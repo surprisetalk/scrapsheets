@@ -156,6 +156,10 @@ issue here.
 that file. Keep the jsdom pairs even in boots: `grep -c "await boot(" page_test.ts library_test.ts`, and the same for
 `glue(` in `glue_test.ts sync_test.ts`.
 
+`NOTE:` The test task caps V8's heap in each file, because garbage was most of the memory that got a run killed on pc. A
+file that outgrows the cap dies with "heap out of memory": first cut what it loads. Alternative: `DENO_JOBS=4`. It saves
+more, and under load the suite came near the hook's time limit.
+
 - `main_test.ts` and `server_test.ts` — the server, in two halves of ordered `t.step`s (the cut is before the MCP step).
   `main_harness.ts` holds the shared boot and helpers. Each half runs in its own OS process, because `main.ts` reads
   `DATABASE_URL` from `Deno.env` at import and in the codex check, steps set and delete the Stripe and Resend keys, and
