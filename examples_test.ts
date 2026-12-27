@@ -1119,6 +1119,8 @@ Deno.test("a query reads the same dates whatever zone its host is in, in both en
     ["datediff(year, '2024-02-29', '2025-02-28')", 1],
     ["datediff(year, '2000-01-01', '2099-12-31')", 99],
     ["datediff(YEAR, '2026-01-01', '2025-01-02')", 0],
+    ["datediff(year, '0001-01-01', '2026-01-01')", 2025],
+    ["dateadd(month, 1, '0050-01-31')", "0050-02-28T00:00:00.000Z"],
     ["cast('2026-01-01' as date)", "26.01.01"],
     ["cast('2026-01-01' as datetime)", "2026.01.01 00:00:00.000"],
     ["hour(cast('2026-01-01 07:00:00' as datetime))", 7],
@@ -1185,6 +1187,28 @@ Deno.test("a join never pairs two blank keys, and reads any word as a key, in bo
     ) {
       const got = (engine(`select a.i as l, b.i as r from ${from}`, rows()) as { data: Row[] }).data;
       assertEquals(got.map(({ l, r }) => [l ?? null, r ?? null]), want, `${name}: ${from}`);
+    }
+    const at = (ms: number, i: number) => ({ i, t: new Date(`2026-01-01T00:00:00.${ms}Z`) });
+    const instants = [[at(100, 1), at(900, 2)], [at(100, 1), at(900, 2)]];
+    for (const on of ["a.t = b.t", "date(a.t) = b.t"]) {
+      const got = (engine(`select a.i, b.i as j from ? a join ? b on ${on}`, instants) as { data: Row[] }).data;
+      assertEquals(got, [{ i: 1, j: 1 }, { i: 2, j: 2 }], `${name}: ${on}`);
+    }
+    // The where of a left join reads the row after the join, not before it.
+    const lone = "select a.i from ? a left join ? b on a.i = b.j and b.v > 0 where b.j is null = true";
+    assertEquals(engine(lone, [[{ i: 1 }, { i: 2 }], [{ j: 1, v: 7 }]]).data, [{ i: 2 }], name);
+    // AlaSQL answers wrong rows to each of these, so it is refused.
+    for (
+      const from of [
+        "? a semi join ? b on a.i = b.i",
+        "? a anti join ? b on a.i = b.i",
+        "? a join ? b on a.i = b.i right join ? c on c.i = b.i",
+        "? a join ? b on a.i = b.i outer join ? c on c.i = b.i",
+        "? a, ? b right join ? c on c.i = b.i",
+      ]
+    ) {
+      const three = [...rows(), [{ i: 9 }]];
+      assertThrows(() => engine(`select a.i from ${from}`, three), Error, "A query cannot hold", `${name}: ${from}`);
     }
     // A row the first join did not match has no key for the second.
     const chained = "select a.i, c.v from ? a left join ? b on a.i = b.i left join ? c on c.i = b.z";

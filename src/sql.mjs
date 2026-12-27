@@ -186,7 +186,9 @@ const shift = (u, n, d) => {
   const months = { quarter: 3, month: 1 }[u] ?? 0;
   if (months || u === "year") {
     // The 31st clamps to the last day of a shorter month, as Postgres does.
-    const to = new Date(Date.UTC(months ? y : y + n, m + n * months, 1, ...rest));
+    // Date.UTC reads the years 0 to 99 as 1900 to 1999.
+    const to = new Date(Date.UTC(2000, 0, 1, ...rest));
+    to.setUTCFullYear(months ? y : y + n, m + n * months, 1);
     const last = new Date(to);
     last.setUTCMonth(to.getUTCMonth() + 1, 0);
     to.setUTCDate(Math.min(day, last.getUTCDate()));
@@ -3422,6 +3424,21 @@ const checkParts = (ast, kinds) => {
         "walk with names, / and as @name, then return (…); filter in a query over the answer",
       );
     }
+    // NOTE: These are refused, because AlaSQL answers them with wrong rows. Alternative: replace its doJoin(), which is private to it, so that costs a fork.
+    for (const [i, { joinmode }] of (kind === "Select" ? node.joins ?? [] : []).entries()) {
+      if (joinmode === "SEMI" || joinmode === "ANTI") {
+        refuse(
+          `a ${joinmode.toLowerCase()} join`,
+          "write `where x in (select ...)`, or `not in` for the rows without a match",
+        );
+      }
+      if ((joinmode === "RIGHT" || joinmode === "OUTER") && i + (node.from?.length ?? 0) > 1) {
+        refuse(
+          `a ${joinmode.toLowerCase()} join after another join`,
+          "make it the first join, or put the joins before it in a from-clause subquery or their own query sheet",
+        );
+      }
+    }
     if (node.into) refuse("an into", "a query answers rows; read them from another sheet with @query:id");
     // It reads the other aggregates before they are finished.
     if (kind === "AggrValue" && node.aggregatorid === "AGGR")
@@ -3504,7 +3521,7 @@ const confine = (alasql) => {
   // AlaSQL finds a joined row by its key's text in a plain object: a blank key would match a blank one, and the word
   // constructor would match a function. So a key starts with =, and a blank one is a word that the other side lacks.
   const none = (v) => v === null || v === undefined || Number.isNaN(v);
-  const text = (v) => typeof v === "object" && !(v instanceof Date) ? JSON.stringify(v) : v;
+  const text = (v) => v instanceof Date ? v.toJSON() : typeof v === "object" ? JSON.stringify(v) : v;
   const keyed = (source, left, right) => {
     const key = (read, side) =>
       read && ((...at) => {
@@ -3528,7 +3545,8 @@ const confine = (alasql) => {
       if (part.op === "AND") left.push(part.right, part.left);
       else if (part.op === "=" && visible(part.left) && visible(part.right)) kept.push(part);
     }
-    if (!kept.length) return;
+    // A row that a left join did not match has no cells yet when this test runs.
+    if (!kept.length || query.sources.some(({ joinmode }) => joinmode && joinmode !== "INNER")) return;
     const loose = query.sources.filter((source) => !source.onleftfn);
     compileWhereJoins.call({ where: kept.reduce((left, right) => new yy.Op({ left, op: "AND", right })) }, query);
     for (const source of loose) keyed(source, source.onleftfn, source.onrightfn);
